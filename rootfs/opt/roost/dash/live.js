@@ -197,12 +197,21 @@ class LiveSession {
     this.emit({ t: 'status', status });
   }
 
-  answer(id, decision, message) {
+  // `answers` is for a question (AskUserQuestion): { "<question text>": "<answer>" }.
+  answer(id, decision, message, answers) {
     const p = this.pending.get(id);
     if (!p) throw Object.assign(new Error('that request is no longer pending'), { status: 409 });
+    if (p.questions) {
+      // Allowing a question without answers runs it with nothing to read back.
+      if (decision === 'allow' || decision === 'always') throw Object.assign(new Error('this is a question: send its answers'), { status: 400 });
+      if (decision === 'answer') {
+        answers = questionAnswers(p.questions, answers);
+        if (!answers) throw Object.assign(new Error('answer every question'), { status: 400 });
+      }
+    } else if (decision === 'answer') throw Object.assign(new Error('that request is not a question'), { status: 400 });
     this.pending.delete(id);
-    p.resolve(decision, message);
-    this.emit({ t: 'permission-resolved', id, decision, message: message || null });
+    p.resolve(decision, message, answers);
+    this.emit({ t: 'permission-resolved', id, decision, message: message || null, answers: decision === 'answer' ? answers : undefined });
     if (!this.pending.size) this.setStatus('tool');
   }
 
@@ -303,11 +312,16 @@ class ClaudeSession extends LiveSession {
 
   askPermission(name, toolInput, opts) {
     const id = opts.toolUseID || crypto.randomUUID();
-    const always = (opts.suggestions || []).filter((s) => s.type === 'addRules' || s.type === 'setMode');
+    // A question (AskUserQuestion) comes through here too: it's answered, not allowed.
+    const questions = name === 'AskUserQuestion' && Array.isArray(toolInput && toolInput.questions) ? toolInput.questions : null;
+    const always = questions ? [] : (opts.suggestions || []).filter((s) => s.type === 'addRules' || s.type === 'setMode');
     return new Promise((resolve) => {
       this.pending.set(id, {
-        resolve: (decision, message) => {
-          if (decision === 'allow' || decision === 'always') {
+        questions,
+        resolve: (decision, message, answers) => {
+          if (decision === 'answer') {
+            resolve({ behavior: 'allow', updatedInput: { ...toolInput, answers } });
+          } else if (decision === 'allow' || decision === 'always') {
             resolve({ behavior: 'allow', updatedInput: toolInput, updatedPermissions: decision === 'always' ? always : undefined });
           } else {
             resolve({ behavior: 'deny', message: message || 'The user declined this action.', interrupt: decision === 'cancel' });
@@ -418,6 +432,20 @@ class ClaudeSession extends LiveSession {
     if (run.wake) run.wake();
     try { run.abort.abort(); } catch {}
   }
+}
+
+// A question's answers, keyed by question text as Claude Code expects, or null unless
+// every question has one. A multi-select answer is its labels joined with ", ".
+function questionAnswers(questions, answers) {
+  if (!answers || typeof answers !== 'object') return null;
+  const out = {};
+  for (const q of questions) {
+    const a = answers[q.question];
+    const v = Array.isArray(a) ? a.map((x) => String(x).trim()).filter(Boolean).join(', ') : typeof a === 'string' ? a.trim() : '';
+    if (!v) return null;
+    out[q.question] = clip(v, 4000);
+  }
+  return out;
 }
 
 // A label for what "Always allow" will do: allow-list rules ("Bash(npm test:*)"),

@@ -683,6 +683,7 @@ function applyEvent(st, ev, now = Date.now()) {
       if (it) {
         it.decision = ev.decision; touch(it);
         if (ev.message && !it.reasonNote) it.reasonNote = ev.message;
+        if (ev.answers) it.answers = ev.answers;
         for (const t of st.items) if (t.kind === 'tool' && !t.result && permFor(it.req, t.tool)) {
           if (ev.decision === 'deny' || ev.decision === 'cancelled') t.denied = true;
           touch(t);
@@ -971,6 +972,7 @@ function renderTodos(todos) {
 
 // Permission titles when the server doesn't send one.
 function permTitle(req, agent) {
+  if (isQuestion(req)) return questionsOf(req).length > 1 ? `${agent} has ${questionsOf(req).length} questions for you` : `${agent} has a question for you`;
   if (req.title) return req.title;
   const k = toolInfo(req.name).kind, i = req.input || {};
   if (k === 'bash') return `${agent} wants to run a command`;
@@ -980,18 +982,121 @@ function permTitle(req, agent) {
   return `${agent} wants to use ${toolInfo(req.name).label}`;
 }
 function permWhat(req, cwd) {
+  if (isQuestion(req)) return questionsOf(req).map((q) => q.question).join(' \u00b7 ');
   const k = toolInfo(req.name).kind, i = req.input || {};
   if (k === 'bash') return bashCommand(i);
   if (i.file_path) return relPath(i.file_path, cwd);
   if (i.url) return i.url;
   return toolInfo(req.name).label;
 }
+// Claude's AskUserQuestion arrives as a permission request, but it is answered, not allowed.
+const isQuestion = (req) => !!req && req.name === 'AskUserQuestion' && Array.isArray(req.input && req.input.questions);
+const questionsOf = (req) => (isQuestion(req) ? req.input.questions : []);
+/**
+ * renderQuestion(item, opts) -> HTMLElement       (an AskUserQuestion request)
+ *   Picks live on item.sel, so a re-render keeps them. opts.onDecide(id, 'answer', null, answers)
+ *   sends {"<question>": "<answer>"}; declining is a deny with an optional message to the agent.
+ */
+function renderQuestion(item, opts = {}) {
+  const req = item.req, agent = opts.agent || 'Claude', qs = questionsOf(req);
+  if (item.decision) {
+    const answered = item.decision === 'answer';
+    const label = answered ? 'Answered' : item.decision === 'cancelled' ? 'Cancelled' : 'Not answered';
+    const a = item.answers || {};
+    return h('div', { class: 'perm-done ' + (answered ? 'allowed' : 'denied') },
+      h('div', { class: 'pd-line' }, icon(answered ? 'check' : 'x', 15), h('b', null, label),
+        h('span', { class: 'pd-what' }, qs.length === 1 ? qs[0].question : plural(qs.length, 'question'))),
+      answered ? qs.map((q) => a[q.question] ? h('p', { class: 'pd-reason' }, qs.length > 1 ? h('span', { class: 'q-done-h' }, (q.header || q.question) + ': ') : null, a[q.question]) : null) : null,
+      item.reasonNote ? h('p', { class: 'pd-reason' }, item.reasonNote) : null);
+  }
+  item.sel = item.sel || qs.map(() => ({ picked: [], other: '', otherOn: false }));
+  const answerOf = (q, i) => {
+    const s = item.sel[i];
+    const parts = s.picked.slice();
+    if (s.otherOn && s.other.trim()) parts.push(s.other.trim());
+    return parts.join(', ');
+  };
+  const titleId = 'pt-' + String(req.id).replace(/[^\w-]/g, '');
+  const send = h('button', { type: 'submit', class: 'btn allow' }, icon('check', 13), qs.length > 1 ? 'Send answers' : 'Send answer');
+  const sync = () => {
+    const ready = qs.every((q, i) => answerOf(q, i));
+    send.disabled = !ready;
+    send.title = ready ? '' : 'Answer every question first';
+  };
+  const blocks = qs.map((q, i) => {
+    const s = item.sel[i], multi = !!q.multiSelect;
+    const preview = h('pre', { class: 'q-preview', hidden: true });
+    const showPreview = () => {
+      const o = (q.options || []).find((x) => x.label === s.picked[s.picked.length - 1]);
+      preview.hidden = !(o && o.preview);
+      preview.textContent = o && o.preview ? o.preview : '';
+    };
+    const other = h('input', { class: 'input q-other-in', placeholder: 'Your own answer', autocomplete: 'off', 'aria-label': `Your own answer to: ${q.question}` });
+    other.value = s.other;
+    other.hidden = !s.otherOn;
+    other.addEventListener('input', () => { s.other = other.value; sync(); });
+    const optBtns = [];
+    const press = () => {
+      for (const b of optBtns) b.setAttribute('aria-pressed', String(b.dataset.other ? s.otherOn : s.picked.includes(b.dataset.label)));
+      other.hidden = !s.otherOn;
+      showPreview(); sync();
+    };
+    for (const o of q.options || []) {
+      const b = h('button', { type: 'button', class: 'q-opt', 'aria-pressed': String(s.picked.includes(o.label)), dataset: { label: o.label },
+        onclick: () => {
+          if (multi) s.picked = s.picked.includes(o.label) ? s.picked.filter((x) => x !== o.label) : s.picked.concat(o.label);
+          else { s.picked = [o.label]; s.otherOn = false; }
+          press();
+        } },
+        h('span', { class: 'q-mark' + (multi ? ' multi' : '') }), h('span', { class: 'q-opt-t' }, h('b', null, o.label), o.description ? h('span', null, o.description) : null));
+      optBtns.push(b);
+    }
+    optBtns.push(h('button', { type: 'button', class: 'q-opt', 'aria-pressed': String(s.otherOn), dataset: { other: '1' },
+      onclick: () => {
+        s.otherOn = multi ? !s.otherOn : true;
+        if (!multi) s.picked = [];
+        press();
+        if (s.otherOn) setTimeout(() => other.focus(), 0);
+      } },
+      h('span', { class: 'q-mark' + (multi ? ' multi' : '') }), h('span', { class: 'q-opt-t' }, h('b', null, 'Other'), h('span', null, 'Type your own answer'))));
+    const block = h('fieldset', { class: 'q-block' },
+      h('legend', { class: 'q-legend' }, q.header ? h('span', { class: 'q-chip' }, q.header) : null, h('span', { class: 'q-text' }, q.question), multi ? h('span', { class: 'q-hint' }, 'pick any') : null),
+      h('div', { class: 'q-opts', role: multi ? 'group' : 'radiogroup' }, optBtns), other, preview);
+    showPreview();
+    return block;
+  });
+  const form = h('form', { class: 'q-form', onsubmit: (e) => {
+    e.preventDefault();
+    if (send.disabled) return;
+    const answers = {};
+    qs.forEach((q, i) => { answers[q.question] = answerOf(q, i); });
+    opts.onDecide(req.id, 'answer', null, answers);
+  } }, blocks, h('div', { class: 'perm-actions' }, send,
+    opts.denyOpen ? null : h('button', { type: 'button', class: 'btn ghost', onclick: () => opts.onDenyOpen(req.id, true) }, 'Reply in chat instead\u2026')));
+  const card = h('div', { class: 'perm q-card', role: 'group', 'aria-labelledby': titleId, 'data-perm': req.id },
+    h('div', { class: 'perm-head' }, h('span', { class: 'perm-icon' }, icon('message', 15)),
+      h('div', { style: 'min-width:0' }, h('div', { class: 'perm-title', id: titleId }, permTitle(req, agent)))),
+    form);
+  if (opts.denyOpen) {
+    const input = h('input', { class: 'input', id: titleId + '-r', placeholder: `Tell ${agent} instead (optional)`, autocomplete: 'off', enterkeyhint: 'send' });
+    input.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); opts.onDenyOpen(req.id, false); } });
+    card.append(h('form', { class: 'perm-deny', onsubmit: (e) => { e.preventDefault(); opts.onDecide(req.id, 'deny', input.value.trim() || 'The user chose not to answer these questions.'); } },
+      h('label', { class: 'sr-only', for: titleId + '-r' }, 'Reply instead of answering'), input,
+      h('div', { class: 'perm-deny-actions' },
+        h('button', { type: 'button', class: 'btn ghost', onclick: () => opts.onDenyOpen(req.id, false) }, 'Cancel'),
+        h('button', { type: 'submit', class: 'btn' }, 'Send instead'))));
+  }
+  sync();
+  return card;
+}
+
 /**
  * renderPermission(item, opts) -> HTMLElement
  *   item = {req: <'permission' event>, decision: null | 'allow' | 'always' | 'deny' | 'cancelled', reasonNote?}
  *   opts = {agent, cwd, projectName, denyOpen, onDenyOpen(id, open), onDecide(id, decision, reason?)}
  */
 function renderPermission(item, opts = {}) {
+  if (isQuestion(item.req)) return renderQuestion(item, opts);
   const req = item.req, agent = opts.agent || 'Claude';
   const i = req.input || {}, k = toolInfo(req.name).kind;
   if (item.decision) {
@@ -1189,7 +1294,7 @@ function createChatView(pane, handlers) {
         const card = R.inner.querySelector(`[data-uid="${CSS.escape(uid)}"]`);
         if (card) (open ? card.querySelector('input') : card.querySelector('.btn.danger'))?.focus();
       },
-      onDecide: (id, decision, reason) => { ui.denyOpen.delete(id); handlers.onDecide(id, decision, reason); },
+      onDecide: (id, decision, reason, answers) => { ui.denyOpen.delete(id); handlers.onDecide(id, decision, reason, answers); },
       onRetry: handlers.onRetry,
     };
   }
@@ -1514,7 +1619,15 @@ function renderTile(it, view) {
     const since = (perm && perm.at) || s.since;
     const denyOpen = perm && view.denyOpen.get(it.key) === perm.id;
     const kids = [tileHead(it, h('span', { class: 'el', style: 'color:var(--sig-ink)' }, 'waiting ', clockEl(since)))];
-    if (perm) {
+    if (perm && perm.name === 'AskUserQuestion') {
+      // Questions are answered in the chat, where the options are.
+      kids.push(h('div', { class: 'ask' },
+        h('div', { class: 'what' }, icon('message', 13), h('span', null, perm.title)),
+        perm.summary ? h('div', { class: 'why' }, perm.summary) : null,
+        s.perms.length > 1 ? h('div', { class: 'more-n' }, `+${plural(s.perms.length - 1, 'more request')} after this one`) : null));
+      kids.push(h('div', { class: 'acts' },
+        h('button', { type: 'button', class: 'btn sm sig', onclick: open }, 'Answer', view.firstKey === it.key ? h('kbd', null, 'A') : null, icon('chevronRight', 11))));
+    } else if (perm) {
       kids.push(h('div', { class: 'ask' },
         h('div', { class: 'what' }, icon('shield', 13), h('span', null, perm.title || `${agent} wants to use `, perm.title ? null : h('b', null, perm.name))),
         perm.summary ? h('div', { class: 'cmd' + (perm.name === 'Bash' ? ' is-sh' : '') }, perm.summary) : null,

@@ -291,12 +291,12 @@ async function sendMessage(text, files, ids) {
 
 const liveKey = (entry) => entry.streamKey || entry.key;
 
-function decideCurrent(id, decision, reason) {
+function decideCurrent(id, decision, reason, answers) {
   const e = App.chats.get(App.view.current);
   if (!e) return;
   const item = e.state.byId.get('perm:' + id);
   if (item && reason) item.reasonNote = reason;
-  api('POST', 'api/live/permission', { key: liveKey(e), id, decision, message: reason || undefined })
+  api('POST', 'api/live/permission', { key: liveKey(e), id, decision, message: reason || undefined, answers })
     .then(() => { if (decision === 'always' && item && item.req.always) toast(`Allowed ${item.req.always}`); pollLiveSoon(); })
     .catch((x) => toast(x.message));
 }
@@ -963,6 +963,7 @@ function palItems(q) {
   for (const it of m.lanes.needs) {
     const perm = it.sum.perms[0];
     if (it.ui === 'error') out.push({ g: 'Needs you', sig: true, icon: 'refresh', label: `Retry: ${it.title}`, hint: proj(it), run: () => retryChat(it) });
+    else if (perm && perm.name === 'AskUserQuestion') out.push({ g: 'Needs you', sig: true, icon: 'message', label: `Answer: ${perm.summary || perm.title}`, hint: proj(it), run: () => openChat(it.key) });
     else if (perm) {
       const what = perm.summary || perm.name;
       out.push({ g: 'Needs you', sig: true, icon: 'check', label: `Allow: ${what}`, hint: proj(it), run: () => boardDecide(it, perm, 'allow') });
@@ -1156,10 +1157,13 @@ function onKey(e) {
     if (App.route === 'chat') {
       const en = App.chats.get(App.view.current);
       const p = en && pendingPermissions(en.state)[0];
-      if (p) { e.preventDefault(); decideCurrent(p.req.id, 'allow'); }
+      // A question needs its answers picked: A takes you to it instead.
+      if (p && isQuestion(p.req)) { e.preventDefault(); chatView.reveal('perm:' + p.req.id); }
+      else if (p) { e.preventDefault(); decideCurrent(p.req.id, 'allow'); }
     } else if (App.route === 'board' && boardView.firstKey) {
       const it = itemFor(boardView.firstKey);
-      if (it && it.sum.perms[0]) { e.preventDefault(); boardDecide(it, it.sum.perms[0], 'allow'); }
+      if (it && it.sum.perms[0] && it.sum.perms[0].name === 'AskUserQuestion') { e.preventDefault(); openChat(it.key); }
+      else if (it && it.sum.perms[0]) { e.preventDefault(); boardDecide(it, it.sum.perms[0], 'allow'); }
     }
     return;
   }

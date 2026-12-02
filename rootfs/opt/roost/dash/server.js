@@ -250,7 +250,7 @@ const server = http.createServer(async (req, res) => {
         }
         const s = live.get(String(b.key || ''));
         if (action === 'interrupt') { await s.interrupt(); return send(res, 200, { ok: true }); }
-        if (action === 'permission') { s.answer(String(b.id), String(b.decision), b.message); return send(res, 200, { ok: true }); }
+        if (action === 'permission') { s.answer(String(b.id), String(b.decision), b.message, b.answers); return send(res, 200, { ok: true }); }
         if (action === 'settings') {
           if (typeof b.mode === 'string') await s.setMode(b.mode);
           if (typeof b.model === 'string') await s.setModel(b.model);

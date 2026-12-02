@@ -107,6 +107,16 @@ class Board {
         break;
       }
       case 'permission': {
+        const agent = this.s.tool === 'codex' ? 'Codex' : 'Claude';
+        const qs = ev.name === 'AskUserQuestion' && ev.input && Array.isArray(ev.input.questions) ? ev.input.questions : null;
+        if (qs) { // a question: answered in the chat, never just "allowed"
+          this.perms.set(ev.id, {
+            id: ev.id, name: ev.name, question: true, at: ev.at,
+            title: qs.length > 1 ? `${agent} has ${qs.length} questions for you` : `${agent} has a question for you`,
+            summary: qs.map((q) => q.question).join(' · '), description: null, always: null,
+          });
+          break;
+        }
         const summary = this.summary(ev.name, ev.input, ev.toolId);
         const description = ev.description || ev.reason || null;
         this.perms.set(ev.id, {
