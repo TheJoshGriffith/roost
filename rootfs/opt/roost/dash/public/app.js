@@ -157,8 +157,10 @@ function connect(entry, streamKey, skipBefore, resume) {
       const wasLive = entry.live;
       entry.live = !!ev.live;
       if (ev.live && entry.state.status !== ev.status) ingest(entry, { t: 'status', status: ev.status });
-      // The session ended while we weren't following it.
-      if (resume && !ev.live && wasLive) ingest(entry, { t: 'status', status: 'offline' });
+      // The session ended while we weren't following it. Its events went with it,
+      // so whatever happened after we stopped following is only in the transcript:
+      // load that rather than show the chat as we last saw it.
+      if (resume && !ev.live && (wasLive || entry.seq > 0)) { reloadHistory(entry); return; }
       let changed = false;
       if (knownModel(entry, ev.model) && entry.state.model == null) { entry.state.model = ev.model; changed = true; }
       if (ev.mode && !entry.state.mode) { entry.state.mode = ev.mode; changed = true; }
@@ -169,6 +171,19 @@ function connect(entry, streamKey, skipBefore, resume) {
     if (skipBefore && ev.at && ev.at < skipBefore && !/^(permission|permission-resolved|status|session|settings)$/.test(ev.t)) return;
     ingest(entry, ev);
   };
+}
+
+// Start a chat over from its transcript, e.g. when its session ended while we
+// weren't following it and the live events we missed are gone with it.
+function reloadHistory(entry) {
+  if (entry.es) { entry.es.close(); entry.es = null; }
+  clearTimeout(entry.retryTimer);
+  Object.assign(entry, { streamKey: null, seq: 0, live: false, loaded: false, loading: false, historyAt: 0 });
+  const old = entry.state;
+  entry.state = createChatState(old.meta);
+  Object.assign(entry.state, { status: 'offline', mode: old.mode, model: old.model });
+  if (chatView.state === old) chatView.show(entry.state, App.view.meta);
+  loadHistory(entry);
 }
 
 // Only the chat on screen keeps a live stream. Browsers allow 6 connections per

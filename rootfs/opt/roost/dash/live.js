@@ -37,6 +37,10 @@ const CLAUDE_BIN = process.env.ROOST_CLAUDE_BIN || '/usr/local/bin/claude';
 const CODEX_BIN = process.env.ROOST_CODEX_BIN || 'codex';
 const MAX_EVENTS = 3000;
 const IDLE_CLOSE_MS = 45 * 60 * 1000;
+// A chat with background work running (a build, a waiter, a dev server) stays open,
+// since closing it kills that work, but not forever: a waiter that never returns
+// would otherwise pin the agent's process indefinitely.
+const BG_CLOSE_MS = 12 * 60 * 60 * 1000;
 const TEXT_LIMIT = 20000;
 
 // ------------------------------------------------------------------ remembered chat settings
@@ -163,6 +167,7 @@ class LiveSession {
     this.pending = new Map();
     this.lastActive = Date.now();
     this.turnStarted = 0;
+    this.background = []; // live background tasks: [{ id, type, description }]
     this.board = new Board(this); // Mission Control's summary, kept up to date by emit()
   }
 
@@ -259,6 +264,7 @@ class ClaudeSession extends LiveSession {
       },
     });
     run.q = q;
+    this.background = []; // the SDK only reports changes, so a new process starts empty
     this.setStatus('idle');
     (async () => {
       try {
@@ -341,6 +347,10 @@ class ClaudeSession extends LiveSession {
         } else if (m.subtype === 'status') {
           if (m.status === 'compacting') this.emit({ t: 'notice', level: 'info', text: 'Compacting context…' });
           this.followMode(m.permissionMode);
+        } else if (m.subtype === 'background_tasks_changed') {
+          // The full set each time; ambient tasks (watchers and the like) aren't work.
+          this.background = (m.tasks || []).filter((t) => !t.ambient)
+            .map((t) => ({ id: t.task_id, type: t.task_type, description: t.description }));
         }
         break;
       case 'stream_event': {
@@ -865,7 +875,7 @@ function list() {
     seen.add(s);
     out.push({
       key: s.id ? `${s.tool}:${s.id}` : [...s.keys][0], keys: [...s.keys], tool: s.tool, cwd: s.cwd, status: s.status, running: s.running,
-      pending: s.pending.size, lastActive: s.lastActive, board: s.board.view(),
+      pending: s.pending.size, background: s.background.length, lastActive: s.lastActive, board: s.board.view(),
     });
   }
   return out;
@@ -878,9 +888,15 @@ function close(key) {
 }
 
 // Close chats nobody has touched in a while (their history stays in the transcript).
+// One still running background work is left alone for longer: closing it would kill
+// that work, and the agent is waiting for it to report back.
+function shouldClose(s, now = Date.now()) {
+  if (s.status === 'waiting' || s.status === 'thinking' || s.status === 'responding' || s.status === 'tool') return false;
+  return now - s.lastActive > (s.background.length ? BG_CLOSE_MS : IDLE_CLOSE_MS);
+}
 setInterval(() => {
   for (const s of new Set(sessions.values())) {
-    if (s.status !== 'waiting' && s.status !== 'thinking' && s.status !== 'responding' && s.status !== 'tool' && Date.now() - s.lastActive > IDLE_CLOSE_MS) {
+    if (shouldClose(s)) {
       s.close();
       for (const k of s.keys) sessions.delete(k);
     }
