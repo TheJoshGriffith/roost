@@ -187,7 +187,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/live/stream') {
       const key = url.searchParams.get('key') || '';
       if (!/^(claude|codex):[A-Za-z0-9-]+$/.test(key)) return send(res, 400, { error: 'bad key' });
-      return live.watch(key, res, Number(url.searchParams.get('since') || 0));
+      return live.watch(key, res, Number(url.searchParams.get('since') || 0), url.searchParams.get('ep') || '');
     }
     if (req.method === 'GET' && p === '/api/live/history') {
       const key = url.searchParams.get('key') || '';

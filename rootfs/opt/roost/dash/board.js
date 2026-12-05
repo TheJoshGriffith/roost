@@ -226,7 +226,7 @@ class Board {
     const busy = BUSY.has(s.status);
     return {
       title: this.title(),
-      model: s.model || null,
+      model: s.runModel || s.model || null,
       mode: s.mode || null,
       turnStartedAt: busy && s.turnStarted ? s.turnStarted : null,
       activity: this.activity(),

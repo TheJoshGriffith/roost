@@ -48,7 +48,7 @@ const TEXT_LIMIT = 20000;
 // and new chats start with the ones you last picked for that tool (never a risky mode).
 //   chat-settings.json: { chats: { "<tool>:<id>": { mode, model } }, last: { <tool>: { mode, model } } }
 // A model of '' means "the tool's default"; a missing one means "not picked".
-const SETTINGS_FILE = path.join(process.env.HOME || '/config/home', '.config/roost/chat-settings.json');
+const SETTINGS_FILE = process.env.ROOST_CHAT_SETTINGS || path.join(process.env.HOME || '/config/home', '.config/roost/chat-settings.json');
 const VALID_MODES = {
   claude: new Set(['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions']),
   codex: new Set(['ask', 'auto', 'full-access']),
@@ -58,6 +58,14 @@ const NO_CARRY = new Set(['bypassPermissions', 'full-access', 'plan']); // never
 const CODEX_POLICY_MODE = { untrusted: 'ask', 'on-request': 'auto', never: 'full-access' };
 const validMode = (tool, mode) => !!(VALID_MODES[tool] && VALID_MODES[tool].has(mode));
 const validModel = (model) => typeof model === 'string' && model.length <= 120 && /^[\w.:\-\[\]/]*$/.test(model);
+// The Claude picker offers families (opus, sonnet, haiku); a full id saved by an older
+// roost (claude-haiku-5-5) is shown and kept as its family, so the picker says what
+// the chat really runs instead of "Default model".
+const pickerModel = (tool, model) => {
+  if (tool !== 'claude' || typeof model !== 'string') return model;
+  const m = model.match(/^claude-(opus|sonnet|haiku)-/);
+  return m ? m[1] : model;
+};
 let settingsStore = null;
 function settingsData() {
   if (!settingsStore) {
@@ -81,14 +89,14 @@ function savedSettings(tool, key) {
   const d = settingsData();
   const isNew = !key || /:new-/.test(key);
   const v = (isNew ? d.last[tool] : d.chats[key]) || {};
-  return { mode: validMode(tool, v.mode) ? v.mode : null, model: validModel(v.model) ? v.model : null };
+  return { mode: validMode(tool, v.mode) ? v.mode : null, model: validModel(v.model) ? pickerModel(tool, v.model) : null };
 }
 // `patch` is { mode } and/or { model }. Saved for the chat (once it has an id), and
 // also as the tool's default for new chats when `asDefault` (an explicit pick).
 function rememberSettings(tool, id, patch, asDefault) {
   const clean = {};
   if (validMode(tool, patch.mode)) clean.mode = patch.mode;
-  if (validModel(patch.model)) clean.model = patch.model;
+  if (validModel(patch.model)) clean.model = pickerModel(tool, patch.model);
   if (!Object.keys(clean).length) return;
   const d = settingsData();
   let changed = false;
@@ -128,7 +136,13 @@ function toText(content) {
 }
 
 // ------------------------------------------------------------------ SSE fan-out
-function watch(key, res, since) {
+// `since` and `ep` say where the client left off: the last event it has and the session
+// that event came from. A different session (roost restarted, or the chat was closed
+// and started again) numbers its events afresh, so all of its events are replayed;
+// the snapshot's `ep` tells a reconnecting client that whatever the old session did
+// after it lost track is only in the transcript. `gap` says the events it missed are
+// no longer all buffered here.
+function watch(key, res, since, ep) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
   });
@@ -137,8 +151,11 @@ function watch(key, res, since) {
   watchers.get(key).add(res);
   const s = sessions.get(key);
   if (s) {
-    for (const ev of s.events) if (ev.seq > since) res.write(`data: ${JSON.stringify(ev)}\n\n`);
-    res.write(`data: ${JSON.stringify({ t: 'snapshot', status: s.status, model: s.model, mode: s.mode, live: true, seq: s.seq })}\n\n`);
+    const same = !ep || ep === s.epoch;
+    const gap = same && since > 0 && s.events.length > 0 && s.events[0].seq > since + 1;
+    const from = same ? since : 0;
+    if (!gap) for (const ev of s.events) if (ev.seq > from) res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    res.write(`data: ${JSON.stringify({ t: 'snapshot', status: s.status, model: s.model, mode: s.mode, live: true, seq: s.seq, ep: s.epoch, gap: gap || undefined })}\n\n`);
   } else {
     res.write(`data: ${JSON.stringify({ t: 'snapshot', status: 'offline', live: false, seq: 0 })}\n\n`);
   }
@@ -163,6 +180,7 @@ class LiveSession {
     this.modelPicked = validModel(model) || saved.model != null; // an explicit pick, not the tool's own default
     this.events = [];
     this.seq = 0;
+    this.epoch = crypto.randomBytes(4).toString('hex'); // which session numbered the events (see watch)
     this.status = 'starting';
     this.pending = new Map();
     this.lastActive = Date.now();
@@ -182,6 +200,7 @@ class LiveSession {
   // `hint` is for the board only (e.g. a tool's output before clipping); it is not sent.
   emit(ev, hint) {
     ev.seq = ++this.seq;
+    ev.ep = this.epoch;
     ev.at = Date.now();
     try { this.board.update(ev, hint); } catch (e) { console.error('roost: board update failed:', e.message); }
     this.events.push(ev);
@@ -349,11 +368,13 @@ class ClaudeSession extends LiveSession {
         if (m.subtype === 'init') {
           const fresh = !this.id;
           this.id = m.session_id;
-          if (m.model) this.model = this.model || m.model;
+          // The id Claude actually runs, for the board. this.model stays the pick
+          // ('' = Claude's default): saving the full id would pin the chat to it.
+          if (m.model) this.runModel = m.model;
           this.addKey(`claude:${m.session_id}`);
           if (fresh) {
             this.remember({ mode: this.mode, model: this.modelPicked ? this.model : undefined }, false);
-            this.emit({ t: 'session', key: `claude:${m.session_id}`, id: m.session_id, model: m.model, mode: m.permissionMode });
+            this.emit({ t: 'session', key: `claude:${m.session_id}`, id: m.session_id, model: this.model, mode: m.permissionMode });
           }
           this.followMode(m.permissionMode);
         } else if (m.subtype === 'compact_boundary') {

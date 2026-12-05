@@ -142,31 +142,57 @@ function rekey(entry, newKey) {
 
 // Follow a chat's live event stream. `skipBefore` drops replayed events that the
 // transcript history already showed. `resume` reconnects a chat we stopped
-// following: the server replays what we missed (everything after entry.seq).
+// following: the server replays what we missed (everything after entry.seq), and
+// if the session we followed is gone (ended, or replaced by a new one) or the
+// server no longer has all we missed, we reload the transcript instead.
 function connect(entry, streamKey, skipBefore, resume) {
-  if (entry.es && entry.streamKey === streamKey) return;
+  if (entry.es && entry.streamKey === streamKey && entry.es.readyState !== EventSource.CLOSED) return;
   if (entry.es) entry.es.close();
+  clearTimeout(entry.reconnectTimer);
   entry.streamKey = streamKey;
   entry.seq = entry.seq || 0;
-  const es = new EventSource(`api/live/stream?key=${encodeURIComponent(streamKey)}&since=${entry.seq}`);
+  const followed = entry.epoch || null; // the session entry.seq counts in
+  const es = new EventSource(`api/live/stream?key=${encodeURIComponent(streamKey)}&since=${entry.seq}${followed ? `&ep=${followed}` : ''}`);
   entry.es = es;
+  es.onopen = () => { entry.streamFails = 0; };
+  // The browser would retry by itself, but with this URL's stale `since` and
+  // without the resume checks, so whatever happened while the connection was down
+  // (the laptop asleep, roost restarting) would silently be missing. When the
+  // server answers a retry with an error it stops retrying altogether, and the chat
+  // would stop updating. Reconnect ourselves instead, as a resume.
+  es.onerror = () => {
+    if (entry.es !== es) return;
+    es.close();
+    entry.es = null;
+    entry.streamFails = (entry.streamFails || 0) + 1;
+    const wait = Math.min(30000, 1000 * 2 ** Math.min(entry.streamFails - 1, 5));
+    entry.reconnectTimer = setTimeout(() => {
+      if (!entry.es && entry.streamKey === streamKey && isOnScreen(entry)) connect(entry, streamKey, 0, true);
+    }, wait);
+  };
   es.onmessage = (m) => {
     let ev;
     try { ev = JSON.parse(m.data); } catch { return; }
     if (ev.t === 'snapshot') {
       const wasLive = entry.live;
       entry.live = !!ev.live;
+      // Whatever happened after we stopped following is only in the transcript when
+      // the session ended meanwhile (its events went with it), a new one replaced it,
+      // or more happened than the server keeps: load that rather than show the chat
+      // as we last saw it.
+      const ended = !ev.live && (wasLive || entry.seq > 0);
+      const replaced = ev.live && followed && ev.ep !== followed;
+      if (resume && (ended || replaced || ev.gap)) { reloadHistory(entry); return; }
+      if (ev.live && ev.ep && ev.ep !== entry.epoch) { entry.epoch = ev.ep; entry.seq = ev.seq || 0; }
       if (ev.live && entry.state.status !== ev.status) ingest(entry, { t: 'status', status: ev.status });
-      // The session ended while we weren't following it. Its events went with it,
-      // so whatever happened after we stopped following is only in the transcript:
-      // load that rather than show the chat as we last saw it.
-      if (resume && !ev.live && (wasLive || entry.seq > 0)) { reloadHistory(entry); return; }
       let changed = false;
       if (knownModel(entry, ev.model) && entry.state.model == null) { entry.state.model = ev.model; changed = true; }
       if (ev.mode && !entry.state.mode) { entry.state.mode = ev.mode; changed = true; }
       if (changed && chatView.state === entry.state) { chatView.update({ changed: [], chrome: true }); scheduleCtx(); }
       return;
     }
+    // A new session (say a message restarted a closed chat) numbers its events from 1.
+    if (ev.ep && ev.ep !== entry.epoch) { entry.epoch = ev.ep; entry.seq = 0; }
     if (ev.seq) entry.seq = Math.max(entry.seq, ev.seq);
     if (skipBefore && ev.at && ev.at < skipBefore && !/^(permission|permission-resolved|status|session|settings)$/.test(ev.t)) return;
     ingest(entry, ev);
@@ -178,7 +204,8 @@ function connect(entry, streamKey, skipBefore, resume) {
 function reloadHistory(entry) {
   if (entry.es) { entry.es.close(); entry.es = null; }
   clearTimeout(entry.retryTimer);
-  Object.assign(entry, { streamKey: null, seq: 0, live: false, loaded: false, loading: false, historyAt: 0 });
+  clearTimeout(entry.reconnectTimer);
+  Object.assign(entry, { streamKey: null, seq: 0, epoch: null, live: false, loaded: false, loading: false, historyAt: 0 });
   const old = entry.state;
   entry.state = createChatState(old.meta);
   Object.assign(entry.state, { status: 'offline', mode: old.mode, model: old.model });
@@ -198,6 +225,16 @@ function followOnly(keep) {
 }
 
 const isOnScreen = (entry) => App.chats.get(App.view.current) === entry;
+
+// Back from sleep or offline: if the chat on screen lost its stream, pick it up
+// now rather than when a (throttled) retry timer gets round to it.
+function followAgain() {
+  const entry = App.chats.get(App.view.current);
+  if (!entry || !entry.loaded || !entry.streamKey) return;
+  if (entry.es && entry.es.readyState !== EventSource.CLOSED) return;
+  entry.streamFails = 0;
+  connect(entry, entry.streamKey, 0, true);
+}
 
 // A chat's history, then its live stream. Only a successful load marks the chat
 // loaded: a failed one (say the server is too busy to answer) is retried while
@@ -1266,7 +1303,8 @@ function initShell() {
   }
   window.addEventListener('hashchange', onRoute);
   window.addEventListener('popstate', onRoute);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { refreshProjects(); refreshStatus(); pollLiveSoon(); } });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { refreshProjects(); refreshStatus(); pollLiveSoon(); followAgain(); } });
+  window.addEventListener('online', followAgain);
 
   // Live elapsed timers.
   setInterval(() => {
