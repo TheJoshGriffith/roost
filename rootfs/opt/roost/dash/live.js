@@ -58,12 +58,14 @@ const NO_CARRY = new Set(['bypassPermissions', 'full-access', 'plan']); // never
 const CODEX_POLICY_MODE = { untrusted: 'ask', 'on-request': 'auto', never: 'full-access' };
 const validMode = (tool, mode) => !!(VALID_MODES[tool] && VALID_MODES[tool].has(mode));
 const validModel = (model) => typeof model === 'string' && model.length <= 120 && /^[\w.:\-\[\]/]*$/.test(model);
-// The Claude picker offers families (opus, sonnet, haiku); a full id saved by an older
-// roost (claude-haiku-5-5) is shown and kept as its family, so the picker says what
-// the chat really runs instead of "Default model".
+// The Claude picker offers Claude Code's aliases (opus, fable, ...); a full id saved by
+// an older roost (claude-haiku-5-5) is shown and kept as the alias that runs it, so the
+// picker says what the chat really runs instead of "Default".
 const pickerModel = (tool, model) => {
-  if (tool !== 'claude' || typeof model !== 'string') return model;
-  const m = model.match(/^claude-(opus|sonnet|haiku)-/);
+  if (tool !== 'claude' || typeof model !== 'string' || !/^claude-/.test(model)) return model;
+  const row = (claudeModels.list || []).find((r) => !r.overflow && r.value !== 'default' && r.resolvedModel === model);
+  if (row) return row.value;
+  const m = !claudeModels.list && model.match(/^claude-(opus|sonnet|haiku|fable)-/);
   return m ? m[1] : model;
 };
 let settingsStore = null;
@@ -858,7 +860,7 @@ async function history(key, limit = 600) {
   // The mode the chat should reopen in: a running session's, else the one roost saved,
   // else (Claude chats started in a terminal) the last one the transcript recorded.
   // Same for the model; Claude transcripts only record full model ids, so a Claude chat
-  // with no saved pick stays on "Default model".
+  // with no saved pick stays on "Default".
   const s = sessions.get(key);
   const saved = savedSettings(tool, key);
   const mode = (s && s.mode) || saved.mode || transcriptMode || null;
@@ -964,15 +966,55 @@ function refreshCodexModels() {
     .finally(() => { codexModels.at = Date.now(); codexModels.loading = null; });
   return codexModels.loading;
 }
-async function models() {
-  const claude = [{ v: '', label: 'Default model' }, { v: 'opus', label: 'Opus' }, { v: 'sonnet', label: 'Sonnet' }, { v: 'haiku', label: 'Haiku' }];
-  if (Date.now() - codexModels.at > (codexModels.list ? 3600 : 120) * 1000) {
-    const p = refreshCodexModels();
-    if (!codexModels.list) await Promise.race([p, new Promise((r) => setTimeout(r, 1500))]);
-  }
-  return { claude, codex: [{ v: '', label: 'Default model' }, ...(codexModels.list || [])], defaults: chatDefaults() };
+// Claude Code's own list (Query.supportedModels): its aliases, their names, and what
+// its default resolves to for this account, so "Default" can say which model that is.
+// Asked of a short-lived Claude Code process that never gets a prompt.
+let claudeModels = { at: 0, list: null, loading: null };
+const CLAUDE_FALLBACK = [{ v: '', label: 'Default model' }, { v: 'opus', label: 'Opus' }, { v: 'fable', label: 'Fable' }, { v: 'sonnet', label: 'Sonnet' }, { v: 'haiku', label: 'Haiku' }];
+function refreshClaudeModels() {
+  if (claudeModels.loading) return claudeModels.loading;
+  claudeModels.loading = (async () => {
+    const { query } = await loadSdk();
+    const abort = new AbortController();
+    async function* noPrompt() { await new Promise((r) => abort.signal.addEventListener('abort', r)); }
+    const q = query({ prompt: noPrompt(), options: {
+      cwd: process.env.HOME || '/', pathToClaudeCodeExecutable: CLAUDE_BIN, env: agentEnv(), settingSources: ['user'], abortController: abort,
+    } });
+    let timer;
+    try {
+      const rows = await Promise.race([q.supportedModels(), new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), 30000); })]);
+      if (Array.isArray(rows) && rows.length) claudeModels.list = rows;
+    } finally {
+      clearTimeout(timer);
+      abort.abort();
+    }
+  })()
+    .catch((e) => console.error('roost: could not list Claude models:', e.message))
+    .finally(() => { claudeModels.at = Date.now(); claudeModels.loading = null; });
+  return claudeModels.loading;
 }
-setTimeout(refreshCodexModels, 5000).unref(); // warm the cache after start-up
+function claudePicker() {
+  const rows = claudeModels.list;
+  if (!rows) return CLAUDE_FALLBACK;
+  const named = (id) => (rows.find((r) => r.value !== 'default' && r.resolvedModel === id) || {}).displayName;
+  const def = rows.find((r) => r.value === 'default');
+  const defName = def && (named(def.resolvedModel) || def.resolvedModel);
+  return [
+    { v: '', label: defName ? `Default (${defName})` : 'Default model' },
+    ...rows.filter((r) => !r.overflow && r.value !== 'default').map((r) => ({ v: r.value, label: r.displayName || r.value, id: r.resolvedModel })),
+  ];
+}
+
+async function models() {
+  const stale = (c) => Date.now() - c.at > (c.list ? 3600 : 120) * 1000;
+  const waits = [];
+  if (stale(claudeModels)) { const p = refreshClaudeModels(); if (!claudeModels.list) waits.push(p); }
+  if (stale(codexModels)) { const p = refreshCodexModels(); if (!codexModels.list) waits.push(p); }
+  if (waits.length) await Promise.race([Promise.all(waits), new Promise((r) => setTimeout(r, 1500))]);
+  return { claude: claudePicker(), codex: [{ v: '', label: 'Default model' }, ...(codexModels.list || [])], defaults: chatDefaults() };
+}
+setTimeout(refreshCodexModels, 5000).unref(); // warm the caches after start-up
+setTimeout(refreshClaudeModels, 3000).unref();
 
 // Ask a short-lived `codex app-server` which models this account can use.
 function codexModelList() {

@@ -116,6 +116,8 @@ function ingest(entry, ev, at) {
 }
 
 const toolOf = (key) => String(key).split(':')[0];
+// A picker value (opus) or the full id a chat runs (claude-opus-5-5), by its name.
+const modelLabel = (tool, v) => ((MODELS[tool] || []).find((m) => m.v === v || (m.id && m.id === v)) || { label: v }).label;
 const knownModel = (entry, v) => typeof v === 'string' && (MODELS[entry.state.meta.tool || toolOf(entry.key)] || []).some((m) => m.v === v);
 const isDraftKey = (key) => /:new-/.test(key);
 
@@ -511,7 +513,7 @@ function localSummary(st, cwd, tool) {
   const u = chatUsage(st);
   s.tokens = u.input + u.cached + u.output || null;
   if (st.status === 'error') { const n = [...st.items].reverse().find((i) => i.kind === 'notice' && i.level === 'error'); s.error = n ? n.text : null; }
-  if (st.model) s.model = ((MODELS[tool] || []).find((m) => m.v === st.model) || { label: st.model }).label;
+  if (st.model) s.model = modelLabel(tool, st.model);
   if (st.mode) s.mode = st.mode;
   return s;
 }
@@ -520,7 +522,7 @@ function serverSummary(b) {
   const t = b.tokens;
   return {
     perms: (b.permissions || []).map((p) => ({ ...p })), activity: b.activity || null, tail: b.tail || [], todos: b.todos || null, lastTurn: b.lastTurn || null,
-    tokens: t ? (t.input || 0) + (t.cached || 0) + (t.output || 0) || null : null, error: b.error || null, model: b.model || null, mode: b.mode || null, since: b.turnStartedAt || null,
+    tokens: t ? (t.input || 0) + (t.cached || 0) + (t.output || 0) || null : null, error: b.error || null, model: b.model ? modelLabel('claude', b.model) : null, mode: b.mode || null, since: b.turnStartedAt || null,
   };
 }
 function makeItem(c, p, loc, lv) {

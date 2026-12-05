@@ -1233,7 +1233,7 @@ const lastOf = (a) => a[a.length - 1];
 // Model pickers. '' = the tool's own default. app.js replaces the Codex list with
 // the models Codex itself reports.
 const MODELS = {
-  claude: [{ v: '', label: 'Default model' }, { v: 'opus', label: 'Opus' }, { v: 'sonnet', label: 'Sonnet' }, { v: 'haiku', label: 'Haiku' }],
+  claude: [{ v: '', label: 'Default model' }, { v: 'opus', label: 'Opus' }, { v: 'fable', label: 'Fable' }, { v: 'sonnet', label: 'Sonnet' }, { v: 'haiku', label: 'Haiku' }],
   codex: [{ v: '', label: 'Default model' }],
 };
 // Features the backend doesn't support yet stay out of the UI.
@@ -1829,7 +1829,7 @@ function renderContext(x, view) {
   const { st, meta, c } = x;
   const sec = (title, right, ...kids) => h('div', { class: 'ctx-sec' }, h('h3', null, h('span', { class: 'lab' }, title), right), ...kids);
   const sm = statusMeta(st);
-  const model = st.model ? ((MODELS[meta.tool] || []).find((m) => m.v === st.model) || { label: st.model }).label : 'default model';
+  const model = ((MODELS[meta.tool] || []).find((m) => m.v === (st.model || '')) || { label: st.model || 'default model' }).label;
   const modeV = st.mode || ((MODES[meta.tool] || [])[0] || {}).v; // same fallback as the composer's picker
   const mode = modeV ? ((MODES[meta.tool] || []).find((m) => m.v === modeV) || { label: modeV }) : null;
   const prompts = c && c.prompts != null ? c.prompts : st.items.filter((i) => i.kind === 'user').length;
