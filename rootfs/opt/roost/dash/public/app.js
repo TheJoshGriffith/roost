@@ -946,10 +946,13 @@ function renderStrip() {
     const asking = rc.some((p) => /\(y\/n\)/i.test(p.console || ''));
     const bad = s.services.filter((x) => x.state !== 'RUNNING');
     const go = () => { location.hash = '#/system'; };
-    $('#health').replaceChildren(
+    $('#health').replaceChildren(...[
       h('button', { type: 'button', title: 'Claude Code Remote Control servers', onclick: go }, h('span', { class: 'dot ' + (asking ? 'sig' : !rc.length ? '' : up === rc.length ? 'ok' : up ? 'warn' : 'bad') }), `RC ${up}/${rc.length}`),
+      // Claude only shows up here when its sign-in needs you.
+      !s.accounts.claude.signedIn || s.accounts.claude.expiringSoon
+        ? h('button', { type: 'button', class: 'h-claude', title: s.accounts.claude.signedIn ? 'Claude\u2019s sign-in ends soon: sign in again' : 'Claude isn\u2019t signed in: sign in', onclick: () => claudeSignIn() }, h('span', { class: 'dot ' + (s.accounts.claude.signedIn ? 'warn' : 'bad') }), 'Claude sign-in') : null,
       h('button', { type: 'button', title: s.accounts.codex.signedIn ? 'Codex is signed in' : 'Codex is not signed in', onclick: go }, h('span', { class: 'dot ' + (s.accounts.codex.signedIn ? 'ok' : 'warn') }), 'Codex'),
-      h('button', { type: 'button', class: 'h-svc', title: bad.length ? bad.map((x) => `${x.name} is ${x.state}`).join('\n') : 'All services running', onclick: go }, h('span', { class: 'dot ' + (bad.length ? 'bad' : 'ok') }), `Services ${s.services.length - bad.length}/${s.services.length}`));
+      h('button', { type: 'button', class: 'h-svc', title: bad.length ? bad.map((x) => `${x.name} is ${x.state}`).join('\n') : 'All services running', onclick: go }, h('span', { class: 'dot ' + (bad.length ? 'bad' : 'ok') }), `Services ${s.services.length - bad.length}/${s.services.length}`)].filter(Boolean));
   }
 }
 function renderSys() {
@@ -991,6 +994,81 @@ const sysView = {
   onVnc: () => Viewer.openVnc(),
   onPreview: (anchor) => Viewer.pick(anchor, null),
 };
+
+// ------------------------------------------------------------------ signing in to Claude
+// Drives `claude auth login` on the server (api/claude/login): it gives a sign-in link,
+// you sign in on any device, and the code claude.ai shows goes back to the CLI.
+async function claudeSignIn() {
+  let done = false;
+  const body = h('div', { class: 'form' });
+  const foot = h('div', { style: 'display:contents' });
+  const cancel = h('button', { type: 'button', class: 'btn', onclick: () => $('#sheet').close() }, 'Cancel');
+  const tokenNote = h('p', { class: 'small-print' }, 'For a sign-in that doesn’t need renewing, you can instead run ', h('code', null, 'claude setup-token'),
+    ' anywhere and save the token as ', h('a', { href: '#/secrets', onclick: () => $('#sheet').close() }, 'the secret CLAUDE_CODE_OAUTH_TOKEN'), '. Plan usage can’t be shown with one.');
+  const show = (kids, buttons) => { body.replaceChildren(...kids, tokenNote); foot.replaceChildren(h('span', { class: 'spacer' }), ...buttons); };
+  openSheet({
+    title: 'Sign in to Claude', body, foot,
+    onClose: () => { if (!done) api('POST', 'api/claude/login/cancel').catch(() => {}); refreshStatus(); },
+  });
+
+  // The first time, pick up a sign-in already waiting for its code (e.g. after a reload).
+  let resume = true;
+  const begin = async () => {
+    show([h('p', { class: 'muted', style: 'margin:0;display:flex;gap:8px;align-items:center' }, spinner(14), 'Starting the sign-in…')], [cancel]);
+    let f;
+    try { f = await api('POST', 'api/claude/login', { resume }, false, 45000); } catch (e) { f = { state: 'failed', error: e.message }; }
+    resume = false;
+    if (!$('#sheet').open) return;
+    if (f.state !== 'waiting') {
+      show([h('p', { class: 'form-error', role: 'alert' }, f.error || 'Couldn’t start the sign-in.')],
+        [cancel, h('button', { type: 'button', class: 'btn primary', onclick: begin }, 'Try again')]);
+      return;
+    }
+    const code = h('input', { class: 'input mono', id: 'cl-code', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: 'Paste the code here' });
+    const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    const submit = h('button', { type: 'submit', class: 'btn primary', form: 'cl-form' }, 'Sign in');
+    const form = h('form', { id: 'cl-form', class: 'form' },
+      h('div', { class: 'field' }, h('div', { class: 'lbl' }, '1. Open the sign-in page'),
+        h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;align-items:center' },
+          h('a', { class: 'btn', href: f.url, target: '_blank', rel: 'noopener' }, 'Open sign-in page', icon('external', 12)),
+          copyButton(() => f.url, 'Copy link', 'Copy the sign-in link')),
+        h('p', { class: 'help' }, 'Sign in with your Claude account. It works on any device; the page shows a code when you’re done.')),
+      h('div', { class: 'field' }, h('label', { class: 'lbl', for: 'cl-code' }, '2. Paste the code'), code),
+      err);
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      err.hidden = true;
+      const v = code.value.trim();
+      if (!v) { err.textContent = 'Paste the code from the sign-in page.'; err.hidden = false; return; }
+      submit.disabled = true; code.disabled = true;
+      submit.replaceChildren(spinner(12), 'Signing in…');
+      let r;
+      try { r = await api('POST', 'api/claude/login/code', { code: v }, false, 90000); } catch (x) { r = { state: 'error', error: x.message }; }
+      if (r.state === 'done') {
+        done = true;
+        const rs = r.restarted || {};
+        show([h('p', { class: 'sx-result ok' }, icon('check', 16), r.account ? `Signed in as ${r.account}.` : 'Signed in.'),
+          h('p', { style: 'margin:0' }, [rs.remoteControl ? `Remote Control is restarting and is back within a few seconds.` : null,
+            rs.chats ? `roost’s open Claude chats pick up the new sign-in with their next message.` : null].filter(Boolean).join(' ') || 'New chats use it straight away.')],
+          [h('button', { type: 'button', class: 'btn primary', onclick: () => $('#sheet').close() }, 'Done')]);
+        tokenNote.remove();
+        refreshStatus(); refreshUsage(true);
+        return;
+      }
+      if (r.state === 'failed' || r.state === 'cancelled') {
+        // The CLI has exited: a new code needs a new sign-in.
+        show([h('p', { class: 'form-error', role: 'alert' }, r.error || 'The sign-in didn’t work.')],
+          [cancel, h('button', { type: 'button', class: 'btn primary', onclick: begin }, 'Start again')]);
+        return;
+      }
+      err.textContent = r.error || 'The sign-in didn’t work.'; err.hidden = false;
+      submit.disabled = false; code.disabled = false; submit.replaceChildren('Sign in');
+    });
+    show([form], [cancel, submit]);
+    if (matchMedia('(pointer: fine)').matches) code.focus();
+  };
+  begin();
+}
 
 // ------------------------------------------------------------------ command palette
 const Pal = { items: [], sel: 0 };

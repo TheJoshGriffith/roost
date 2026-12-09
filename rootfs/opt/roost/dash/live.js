@@ -28,6 +28,7 @@ const { spawn } = require('child_process');
 const chats = require('./chats');
 const secrets = require('./secrets');
 const uploads = require('./uploads');
+const claudeAuth = require('./claude-auth');
 const { Board } = require('./board');
 
 // Secrets are read at the start of each agent process, so edits apply to new chats.
@@ -421,6 +422,7 @@ class ClaudeSession extends LiveSession {
           tokens: m.usage ? { input: (m.usage.input_tokens || 0) + (m.usage.cache_creation_input_tokens || 0), cached: m.usage.cache_read_input_tokens || 0, output: m.usage.output_tokens || 0 } : null,
           error: m.is_error ? clip(m.result || m.subtype, 2000) : null,
         });
+        if (m.is_error) claudeAuth.noteError(m.result);
         this.turnStarted = 0;
         this.setStatus('idle');
         break;
@@ -550,10 +552,12 @@ class CodexSession extends LiveSession {
     const r = this.id ? await this.call('thread/resume', { threadId: this.id, ...opts }) : await this.call('thread/start', opts);
     const fresh = !this.id;
     this.id = r.thread.id;
-    this.model = this.model || r.model || '';
+    // The model Codex runs, for the board; this.model stays the pick ('' = Codex's
+    // default), so a chat on the default isn't pinned to today's default model.
+    this.runModel = r.model || null;
     this.addKey(`codex:${this.id}`);
     if (fresh) this.remember({ mode: this.mode, model: this.modelPicked ? this.model : undefined }, false);
-    if (fresh) this.emit({ t: 'session', key: `codex:${this.id}`, id: this.id, model: r.model, mode: this.mode });
+    if (fresh) this.emit({ t: 'session', key: `codex:${this.id}`, id: this.id, model: this.model, mode: this.mode });
     this.setStatus('idle');
   }
 
@@ -780,11 +784,18 @@ class CodexSession extends LiveSession {
     this.restartOnNextSend = true;
   }
 
+  // Resolves once the app-server has exited: until then it still holds the thread,
+  // and a new one resuming it is refused ("already has an active writer").
   close() {
     this.ended = true;
     const proc = this.proc;
     this.proc = null;
-    if (proc) proc.kill('SIGTERM');
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+    return new Promise((resolve) => {
+      const kill = setTimeout(() => proc.kill('SIGKILL'), 5000);
+      proc.once('exit', () => { clearTimeout(kill); resolve(); });
+      proc.kill('SIGTERM');
+    });
   }
 }
 
@@ -879,7 +890,7 @@ async function ensure({ key, tool, cwd, model, mode }) {
   }
   const id = key && !key.split(':')[1].startsWith('new-') ? key.split(':')[1] : null;
   if (s) { // restart an exited or reconfigured session in place, keeping its event history
-    s.close();
+    await s.close();
     s.restartOnNextSend = false;
     if (validModel(model)) { s.model = model; s.modelPicked = true; }
     if (validMode(s.tool, mode)) s.mode = mode;
@@ -892,7 +903,15 @@ async function ensure({ key, tool, cwd, model, mode }) {
     if (!id) rememberSettings(tool, null, { mode, model }, true); // picked for a new chat
   }
   s.setStatus('starting');
-  await s.start();
+  try {
+    await s.start();
+  } catch (e) {
+    // Don't leave it "starting" for good: that reads as busy, and busy chats are never tidied up.
+    await s.close();
+    s.emit({ t: 'notice', level: 'error', text: `Couldn't start ${s.tool === 'codex' ? 'Codex' : 'Claude'}: ${e.message}` });
+    s.setStatus('error');
+    throw e;
+  }
   return s;
 }
 
@@ -930,6 +949,18 @@ function list() {
     });
   }
   return out;
+}
+
+// After signing in to Claude again: every Claude chat restarts in place (keeping its
+// history) before its next message, so it picks up the new login. Returns how many.
+function restartClaude() {
+  let n = 0;
+  for (const s of new Set(sessions.values())) {
+    if (s.tool !== 'claude') continue;
+    s.restartOnNextSend = true;
+    n++;
+  }
+  return n;
 }
 
 function close(key) {
@@ -1047,4 +1078,4 @@ async function rename(key, title) {
   await renameSession(id, title);
 }
 
-module.exports = { watch, send, get, list, close, history, models, rename, CODEX_MODES };
+module.exports = { watch, send, get, list, close, restartClaude, history, models, rename, CODEX_MODES };

@@ -1215,7 +1215,9 @@ function renderMessage(item, ctx) {
     }
     case 'notice':
       if (item.level === 'error') {
-        el = h('div', { class: 'ev ev-error', role: 'alert' }, icon('alert', 17), h('div', { class: 'err-main' }, h('div', { class: 'err-title' }, 'Something went wrong'), h('div', { class: 'err-text' }, item.text)),
+        const auth = isAuthError(item.text);
+        el = h('div', { class: 'ev ev-error', role: 'alert' }, icon('alert', 17), h('div', { class: 'err-main' }, h('div', { class: 'err-title' }, auth ? 'Claude isn\u2019t signed in' : 'Something went wrong'), h('div', { class: 'err-text' }, item.text)),
+          auth ? h('button', { type: 'button', class: 'btn small primary', onclick: () => claudeSignIn() }, 'Sign in') : null,
           ctx.onRetry && ctx.state.status === 'error' && item === lastOf(ctx.state.items.filter((x) => x.kind === 'notice' && x.level === 'error'))
             ? h('button', { type: 'button', class: 'btn small', onclick: (e) => { e.currentTarget.remove(); ctx.onRetry(); } }, icon('refresh', 14), 'Retry') : null);
       } else {
@@ -1610,6 +1612,7 @@ function renderTile(it, view) {
       tileHead(it, h('span', { class: 'el', style: 'color:var(--bad-ink)' }, 'error', s.since ? [' · ', clockEl(s.since)] : null)),
       h('div', { class: 'err-msg' }, s.error || (s.lastTurn && s.lastTurn.error) || 'The last turn failed. Open the chat to see what happened.'),
       h('div', { class: 'acts' },
+        isAuthError(s.error || (s.lastTurn && s.lastTurn.error)) ? h('button', { type: 'button', class: 'btn sm primary', onclick: () => claudeSignIn() }, 'Sign in') : null,
         h('button', { type: 'button', class: 'btn sm', onclick: () => view.onRetry(it) }, icon('refresh', 12), 'Retry turn'), openBtn,
         h('span', { class: 'sp' }),
         h('span', { class: 'meta' }, [s.model, plural(it.prompts || 0, 'prompt'), s.tokens ? fmtTokens(s.tokens) + ' tok' : null].filter(Boolean).join(' · '))));
@@ -1889,9 +1892,20 @@ function renderContext(x, view) {
 
 /* ======================================================= 8. system */
 // Consumes the existing GET api/status and GET api/usage shapes.
+// A turn or chat that failed because Claude's sign-in has ended (see claude-auth.js).
+const isAuthError = (t) => /failed to authenticate|not logged in|log ?in again|login (has )?expired|reached its time limit|oauth token (has )?expired/i.test(String(t || ''));
+// "2d 4h", "14m": how long until the Claude login reaches its time limit.
+const claudeExpiry = (c) => (c && c.expiresAt ? fmtUntil(new Date(c.expiresAt) - Date.now()) : '');
 function setupSteps(s) {
   const a = s.accounts, steps = [];
-  if (!a.claude.signedIn) steps.push({ text: ['Sign in to Claude: run ', h('code', null, 'roost-setup claude'), ' in a terminal.'], action: { label: 'Terminal', href: 'term/' } });
+  const signIn = (label) => ({ label, run: () => claudeSignIn() });
+  if (!a.claude.signedIn) {
+    steps.push(a.claude.ended
+      ? { text: ['Claude\u2019s sign-in has ended. Chats and Remote Control can\u2019t run until you sign in again.'], bad: true, action: signIn('Sign in') }
+      : { text: ['Sign in to Claude so chats and Remote Control can run.'], action: signIn('Sign in') });
+  } else if (a.claude.expiringSoon) {
+    steps.push({ text: [`Claude\u2019s sign-in ends in ${claudeExpiry(a.claude)}. Sign in again before then to avoid an interruption.`], action: signIn('Sign in again') });
+  }
   const waiting = (s.rc.projects || []).find((p) => /\(y\/n\)/i.test(p.console || ''));
   if (waiting) steps.push({ text: ['Remote Control in ', h('b', null, waiting.name || waiting.dir), ' is asking a question.'], answer: waiting.session, sig: true });
   if (!a.codex.signedIn) steps.push({ text: ['Sign in to Codex with ', h('code', null, 'roost-setup codex'), '.'], optional: true });
@@ -1965,8 +1979,9 @@ function renderSystem(s, view) {
     ...badSvc.map((x) => h('div', { class: 'attn bad' }, icon('alert', 14), h('div', { class: 'x' }, `${x.name} is ${x.state}`, h('small', null, x.detail)),
       h('button', { type: 'button', class: 'btn sm', onclick: () => view.onLog(x.name) }, 'Log'),
       x.name === 'dash' || x.name === 'caddy' ? null : h('button', { type: 'button', class: 'btn sm', onclick: () => view.onRestart(x.name) }, 'Restart'))),
-    ...steps.map((st) => h('div', { class: 'attn' + (st.sig ? ' sig' : '') }, icon(st.sig ? 'cloud' : 'info', 14), h('div', { class: 'x' }, st.text, st.optional ? h('span', { class: 'opt' }, 'optional') : null),
+    ...steps.map((st) => h('div', { class: 'attn' + (st.sig ? ' sig' : st.bad ? ' bad' : '') }, icon(st.sig ? 'cloud' : st.bad ? 'alert' : 'info', 14), h('div', { class: 'x' }, st.text, st.optional ? h('span', { class: 'opt' }, 'optional') : null),
       st.answer ? h('button', { type: 'button', class: 'btn sm sig', onclick: () => view.onAnswer(st.answer) }, 'Answer “y”')
+        : st.action && st.action.run ? h('button', { type: 'button', class: 'btn sm' + (st.bad ? ' primary' : ''), onclick: st.action.run }, st.action.label)
         : st.action ? h('a', { class: 'btn sm', href: st.action.href, target: st.action.internal ? null : '_blank' }, st.action.label) : null)),
   ];
   const attention = panel('Needs attention', attnRows.length ? String(attnRows.length) : null,
@@ -1985,11 +2000,15 @@ function renderSystem(s, view) {
       !p.running && !p.console ? h('p', { class: 'small-print', style: 'margin:0 12px 10px' }, 'Not running yet. The watchdog starts it within ~15s.') : null);
   };
   const claude = panel(h('span', { style: 'display:flex;align-items:center;gap:8px' }, toolBadge('claude'), h('h2', null, 'Claude Code')),
-    [h('span', { class: 'dot ' + (a.claude.signedIn ? 'ok' : 'bad') }), a.claude.signedIn ? ['signed in', a.claude.account ? ' · ' + a.claude.account : '', a.claude.browserMcp ? ' · browser MCP' : ''].join('') : 'not signed in'],
+    [h('span', { class: 'dot ' + (!a.claude.signedIn ? 'bad' : a.claude.expiringSoon ? 'warn' : 'ok') }),
+      a.claude.signedIn ? ['signed in', a.claude.account ? ' · ' + a.claude.account : '', a.claude.token && !a.claude.account ? ' · token' : '', a.claude.browserMcp ? ' · browser MCP' : ''].join('') : a.claude.ended ? 'sign-in ended' : 'not signed in'],
     projects.length ? h('div', null, projects.map(rcRow)) : h('div', { class: 'panel-b' }, h('p', null, 'No Remote Control servers.')),
     h('div', { class: 'panel-b', style: 'border-top:1px solid var(--line);display:flex;gap:6px;flex-wrap:wrap;align-items:center' },
+      h('button', { type: 'button', class: 'btn sm' + (a.claude.signedIn ? '' : ' primary'), onclick: () => claudeSignIn() }, a.claude.signedIn ? 'Sign in again' : 'Sign in'),
       h('a', { class: 'btn sm', href: 'https://claude.ai/code', target: '_blank', rel: 'noopener' }, 'Open claude.ai/code', icon('external', 11)),
-      h('span', { class: 'small-print', style: 'margin:0' }, 'Sessions also show in the Claude apps and keep running with every client closed.')));
+      h('span', { class: 'small-print', style: 'margin:0' }, a.claude.signedIn && a.claude.expiresAt
+        ? `This sign-in ends in ${claudeExpiry(a.claude)} (${new Date(a.claude.expiresAt).toLocaleDateString()}). Sessions also show in the Claude apps.`
+        : 'Sessions also show in the Claude apps and keep running with every client closed.')));
   const codex = panel(h('span', { style: 'display:flex;align-items:center;gap:8px' }, toolBadge('codex'), h('h2', null, 'Codex')),
     [h('span', { class: 'dot ' + (a.codex.signedIn ? 'ok' : 'warn') }), a.codex.signedIn ? 'signed in' : 'not signed in'],
     h('div', { class: 'panel-b', style: 'display:flex;gap:6px;flex-wrap:wrap;align-items:center' },

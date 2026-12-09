@@ -76,7 +76,9 @@ Open the dashboard. A **Finish setting up** card lists what's left. In the dashb
 roost-setup
 ```
 
-This walks through git identity, GitHub CLI, Codex (device-code login) and Claude (`claude auth login`). After Claude signs in, the Remote Control server starts. **The first time, it asks `Enable Remote Control? (y/n)`**. Answer it from the dashboard's **Answer "y"** button or from the console.
+This walks through git identity, GitHub CLI, Codex (device-code login) and Claude (`claude auth login`). After Claude signs in, the Remote Control server starts.
+
+You can also sign in to Claude from the dashboard: **System → Claude Code → Sign in** gives you a link to open on any device, and you paste back the code it shows. Claude logins have a time limit. roost warns you a few days before one ends, and once it has ended the top bar, the System screen and any failed chat offer **Sign in**. Signing in restarts Remote Control, and roost's open chats pick up the new login with their next message. For a login that doesn't need renewing, save a token from `claude setup-token` as the secret `CLAUDE_CODE_OAUTH_TOKEN`. **The first time, it asks `Enable Remote Control? (y/n)`**. Answer it from the dashboard's **Answer "y"** button or from the console.
 
 After that, open [claude.ai/code](https://claude.ai/code), or the Claude app on your phone or desktop. Your roost sessions are listed there.
 

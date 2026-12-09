@@ -10,16 +10,19 @@ name="${3:-}"
 
 cd "$path" || { echo "cannot cd to $path"; sleep 60; exit 1; }
 
+# Ask Claude itself: a login that reached its time limit leaves .credentials.json behind.
+# roost-env, so a CLAUDE_CODE_OAUTH_TOKEN secret counts.
 logged_in() {
-  [ -s "$HOME/.claude/.credentials.json" ] || [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]
+  /usr/local/bin/roost-env claude auth status > /dev/null 2>&1
 }
 
 while true; do
   if ! logged_in; then
     clear
-    echo "roost: Claude Code isn't signed in yet."
+    echo "roost: Claude Code isn't signed in (or its sign-in has ended)."
     echo
-    echo "  Open the web terminal and run:  roost-setup claude"
+    echo "  Sign in from the dashboard (System > Claude Code > Sign in),"
+    echo "  or in the web terminal run:  roost-setup claude"
     echo
     echo "Checking again in 20s..."
     sleep 20

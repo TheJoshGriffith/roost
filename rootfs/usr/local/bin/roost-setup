@@ -7,10 +7,12 @@ ask() { local a; read -r -p "$1 [y/N] " a; [[ "${a,,}" == y* ]]; }
 
 setup_claude() {
   bold "Claude Code sign-in"
-  if [ -s "$HOME/.claude/.credentials.json" ]; then
-    echo "Already signed in. (Run 'claude auth logout' first to switch accounts.)"
+  if claude auth status > /dev/null 2>&1; then
+    echo "Already signed in. (Run 'claude auth login' to sign in again, e.g. to switch accounts.)"
   else
+    [ -s "$HOME/.claude/.credentials.json" ] && echo "The previous sign-in has ended."
     echo "Opening the login flow. Open the URL it prints on any device, then paste the code back here."
+    echo "(The dashboard can do this too: System > Claude Code > Sign in.)"
     claude auth login || claude /login
   fi
   local sess=rc-workspace

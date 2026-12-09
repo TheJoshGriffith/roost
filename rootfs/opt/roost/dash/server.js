@@ -13,6 +13,7 @@ const secrets = require('./secrets');
 const previews = require('./previews');
 const usage = require('./usage');
 const uploads = require('./uploads');
+const claudeAuth = require('./claude-auth');
 
 const PORT = Number(process.env.DASH_PORT || 7682);
 const HOME = process.env.HOME || '/config/home';
@@ -100,17 +101,30 @@ function accounts() {
   const keys = (readText(path.join(HOME, '.ssh/authorized_keys')) + '\n' + readText(path.join(STATE, 'ssh/authorized_keys')))
     .split('\n').filter((l) => l.trim() && !l.startsWith('#')).length;
   return {
-    claude: {
-      signedIn: nonEmpty(path.join(HOME, '.claude/.credentials.json')) || !!process.env.CLAUDE_CODE_OAUTH_TOKEN,
-      account: (claudeCfg.oauthAccount && claudeCfg.oauthAccount.emailAddress) || null,
-      browserMcp: !!(claudeCfg.mcpServers && claudeCfg.mcpServers.browser),
-    },
+    // From `claude auth status` (see claude-auth.js): a credentials file can outlive its login.
+    claude: (() => {
+      const st = claudeAuth.cached() || { signedIn: nonEmpty(path.join(HOME, '.claude/.credentials.json')) || !!process.env.CLAUDE_CODE_OAUTH_TOKEN };
+      return {
+        ...st,
+        account: st.account || (claudeCfg.oauthAccount && claudeCfg.oauthAccount.emailAddress) || null,
+        browserMcp: !!(claudeCfg.mcpServers && claudeCfg.mcpServers.browser),
+      };
+    })(),
     codex: { signedIn: nonEmpty(path.join(HOME, '.codex/auth.json')) },
     // gh is signed in by its own login, or by a GH_TOKEN / GITHUB_TOKEN secret.
     github: (() => { const t = secrets.env(); const tok = t.GH_TOKEN ? 'GH_TOKEN' : t.GITHUB_TOKEN ? 'GITHUB_TOKEN' : null; return { signedIn: !!ghUser || !!tok, user: ghUser || tok }; })(),
     gitlab: { signedIn: !!secrets.env().GITLAB_TOKEN },
     ssh: { enabled: process.env.ROOST_SSH === 'true', port: Number(process.env.ROOST_SSH_PORT || 2222), authorizedKeys: keys },
   };
+}
+
+// A new sign-in only reaches running Claude processes when they start again: restart the
+// Remote Control servers (their watchdog brings them back within seconds) and have roost's
+// own chats restart in place before their next message.
+async function afterClaudeSignIn() {
+  const sessions = rcProjects().map((p) => p.session);
+  for (const s of sessions) await run('tmux', ['kill-session', '-t', `=${s}`]);
+  return { remoteControl: sessions.length, chats: live.restartClaude() };
 }
 
 function tail(file, bytes = 64 * 1024) {
@@ -166,7 +180,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && p === '/api/health') return send(res, 200, { ok: true });
     if (req.method === 'GET' && p === '/api/status') {
-      const [svc, rc, browser] = await Promise.all([services(), rcStatus(), browserStatus()]);
+      const [svc, rc, browser] = await Promise.all([services(), rcStatus(), browserStatus(), claudeAuth.status()]);
       return send(res, 200, {
         name: process.env.ROOST_NAME || 'roost',
         versions, services: svc, rc, browser, accounts: accounts(),
@@ -184,6 +198,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/secrets') return send(res, 200, await secrets.list());
     if (req.method === 'GET' && p === '/api/secrets/tools') return send(res, 200, await secrets.tools(url.searchParams.get('refresh') === '1'));
     if (req.method === 'GET' && p === '/api/live/models') return send(res, 200, await live.models());
+    if (req.method === 'GET' && p === '/api/claude/auth') return send(res, 200, { status: await claudeAuth.status(url.searchParams.get('refresh') === '1'), flow: claudeAuth.flow() });
     if (req.method === 'GET' && p === '/api/live/stream') {
       const key = url.searchParams.get('key') || '';
       if (!/^(claude|codex):[A-Za-z0-9-]+$/.test(key)) return send(res, 400, { error: 'bad key' });
@@ -277,6 +292,14 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === 'POST' && (m = p.match(/^\/api\/chats\/(claude|codex)\/([A-Za-z0-9-]+)\/open$/))) {
         return send(res, 200, await projects.openChat(`${m[1]}:${m[2]}`));
+      }
+      // Signing in to Claude again (see claude-auth.js).
+      if (req.method === 'POST' && p === '/api/claude/login') return send(res, 200, await claudeAuth.start(await readJsonBody(req)));
+      if (req.method === 'POST' && p === '/api/claude/login/cancel') return send(res, 200, claudeAuth.cancel());
+      if (req.method === 'POST' && p === '/api/claude/login/code') {
+        const r = await claudeAuth.submit((await readJsonBody(req)).code);
+        if (r.state === 'done') r.restarted = await afterClaudeSignIn();
+        return send(res, 200, r);
       }
       if ((m = p.match(/^\/api\/services\/([\w-]+)\/restart$/))) {
         if (!SERVICES.has(m[1])) return send(res, 404, { error: 'unknown service' });
