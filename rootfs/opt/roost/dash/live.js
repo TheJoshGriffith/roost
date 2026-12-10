@@ -62,9 +62,21 @@ const validModel = (model) => typeof model === 'string' && model.length <= 120 &
 // The Claude picker offers Claude Code's aliases (opus, fable, ...); a full id saved by
 // an older roost (claude-haiku-5-5) is shown and kept as the alias that runs it, so the
 // picker says what the chat really runs instead of "Default".
+// A bare alias (fable) the list offers under another value (claude-fable-5-2[1m]) is
+// shown as that value too; otherwise the picker can't find it and shows "Default".
 const pickerModel = (tool, model) => {
-  if (tool !== 'claude' || typeof model !== 'string' || !/^claude-/.test(model)) return model;
-  const row = (claudeModels.list || []).find((r) => !r.overflow && r.value !== 'default' && r.resolvedModel === model);
+  if (tool !== 'claude' || typeof model !== 'string' || !model) return model;
+  const rows = (claudeModels.list || []).filter((r) => !r.overflow && r.value !== 'default');
+  if (rows.some((r) => r.value === model)) return model;
+  const family = /^(opus|sonnet|haiku|fable)$/.test(model) && model;
+  if (family) {
+    const row = rows.find((r) => new RegExp(`^claude-${family}-`).test(r.resolvedModel || ''));
+    return row ? row.value : model;
+  }
+  if (!/^claude-/.test(model)) return model;
+  // claude-fable-5-2[1m] (a 1M-context pick from a list offered while signed out) too.
+  const id = model.replace(/\[1m\]$/, '');
+  const row = rows.find((r) => r.resolvedModel === id);
   if (row) return row.value;
   const m = !claudeModels.list && model.match(/^claude-(opus|sonnet|haiku|fable)-/);
   return m ? m[1] : model;
@@ -1000,11 +1012,14 @@ function refreshCodexModels() {
 // Claude Code's own list (Query.supportedModels): its aliases, their names, and what
 // its default resolves to for this account, so "Default" can say which model that is.
 // Asked of a short-lived Claude Code process that never gets a prompt.
-let claudeModels = { at: 0, list: null, loading: null };
+// Signed out, Claude Code offers a different list, so one fetched then (e.g. while a
+// login had ended) is dropped once the sign-in state changes.
+let claudeModels = { at: 0, list: null, loading: null, signedIn: null };
 const CLAUDE_FALLBACK = [{ v: '', label: 'Default model' }, { v: 'opus', label: 'Opus' }, { v: 'fable', label: 'Fable' }, { v: 'sonnet', label: 'Sonnet' }, { v: 'haiku', label: 'Haiku' }];
 function refreshClaudeModels() {
   if (claudeModels.loading) return claudeModels.loading;
   claudeModels.loading = (async () => {
+    const auth = await claudeAuth.status().catch(() => null);
     const { query } = await loadSdk();
     const abort = new AbortController();
     async function* noPrompt() { await new Promise((r) => abort.signal.addEventListener('abort', r)); }
@@ -1014,7 +1029,7 @@ function refreshClaudeModels() {
     let timer;
     try {
       const rows = await Promise.race([q.supportedModels(), new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), 30000); })]);
-      if (Array.isArray(rows) && rows.length) claudeModels.list = rows;
+      if (Array.isArray(rows) && rows.length) { claudeModels.list = rows; claudeModels.signedIn = auth ? auth.signedIn : null; }
     } finally {
       clearTimeout(timer);
       abort.abort();
@@ -1037,6 +1052,11 @@ function claudePicker() {
 }
 
 async function models() {
+  const auth = claudeAuth.cached();
+  if (claudeModels.list && auth && claudeModels.signedIn != null && claudeModels.signedIn !== auth.signedIn) {
+    claudeModels.list = null; // serve the fallback until the new list arrives
+    claudeModels.at = 0;
+  }
   const stale = (c) => Date.now() - c.at > (c.list ? 3600 : 120) * 1000;
   const waits = [];
   if (stale(claudeModels)) { const p = refreshClaudeModels(); if (!claudeModels.list) waits.push(p); }
