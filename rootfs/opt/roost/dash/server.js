@@ -182,7 +182,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/status') {
       const [svc, rc, browser] = await Promise.all([services(), rcStatus(), browserStatus(), claudeAuth.status()]);
       return send(res, 200, {
-        name: process.env.ROOST_NAME || 'roost',
+        name: process.env.ROOST_NAME || 'roost', assetVersion: ASSET_VERSION,
         versions, services: svc, rc, browser, accounts: accounts(),
         vnc: { mode: process.env.ROOST_VNC_MODE || 'localhost' },
         sudo: process.env.ROOST_SUDO === 'true',

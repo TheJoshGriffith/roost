@@ -139,6 +139,7 @@ class Board {
         this.lastTurn = {
           ok: !!ev.ok, durationMs: ev.durationMs == null ? null : ev.durationMs, cost: ev.cost == null ? null : ev.cost,
           tokens: tokens ? sumTokens(tokens) : null,
+          models: ev.models || null,
           files: this.turn.files.size, added: this.turn.added, removed: this.turn.removed,
           endedAt: ev.at, error: ev.error || null,
         };

@@ -101,8 +101,6 @@ function entryFor(key) {
 function ingest(entry, ev, at) {
   ev.type = ev.type || ev.t;
   if (ev.type === 'session') {
-    // Only keep a model name the picker knows (the server reports full model ids).
-    if (!knownModel(entry, ev.model)) delete ev.model;
     rekey(entry, ev.key);
   }
   if (ev.type === 'status') entry.live = ev.status !== 'closed' && ev.status !== 'offline';
@@ -118,7 +116,6 @@ function ingest(entry, ev, at) {
 const toolOf = (key) => String(key).split(':')[0];
 // A picker value (opus) or the full id a chat runs (claude-opus-5-5), by its name.
 const modelLabel = (tool, v) => ((MODELS[tool] || []).find((m) => m.v === v || (m.id && m.id === v)) || { label: v }).label;
-const knownModel = (entry, v) => typeof v === 'string' && (MODELS[entry.state.meta.tool || toolOf(entry.key)] || []).some((m) => m.v === v);
 const isDraftKey = (key) => /:new-/.test(key);
 
 // A new chat got its real id: register it under that key and update the URL.
@@ -188,7 +185,8 @@ function connect(entry, streamKey, skipBefore, resume) {
       if (ev.live && ev.ep && ev.ep !== entry.epoch) { entry.epoch = ev.ep; entry.seq = ev.seq || 0; }
       if (ev.live && entry.state.status !== ev.status) ingest(entry, { t: 'status', status: ev.status });
       let changed = false;
-      if (knownModel(entry, ev.model) && entry.state.model == null) { entry.state.model = ev.model; changed = true; }
+      if (typeof ev.model === 'string' && entry.state.model == null) { entry.state.model = ev.model; changed = true; }
+      if (typeof ev.runningModel === 'string' && entry.state.runningModel !== ev.runningModel) { entry.state.runningModel = ev.runningModel; changed = true; }
       if (ev.mode && !entry.state.mode) { entry.state.mode = ev.mode; changed = true; }
       if (changed && chatView.state === entry.state) { chatView.update({ changed: [], chrome: true }); scheduleCtx(); }
       return;
@@ -210,7 +208,7 @@ function reloadHistory(entry) {
   Object.assign(entry, { streamKey: null, seq: 0, epoch: null, live: false, loaded: false, loading: false, historyAt: 0 });
   const old = entry.state;
   entry.state = createChatState(old.meta);
-  Object.assign(entry.state, { status: 'offline', mode: old.mode, model: old.model });
+  Object.assign(entry.state, { status: 'offline', mode: old.mode, model: old.model, runningModel: old.runningModel });
   if (chatView.state === old) chatView.show(entry.state, App.view.meta);
   loadHistory(entry);
 }
@@ -279,7 +277,7 @@ async function loadHistory(entry) {
     // The chat's remembered settings, so its pickers show what it will actually resume with.
     let changed = false;
     if (mode && !entry.state.mode) { entry.state.mode = mode; changed = true; }
-    if (model != null && entry.state.model == null && knownModel(entry, model)) { entry.state.model = model; changed = true; }
+    if (model != null && entry.state.model == null) { entry.state.model = model; changed = true; }
     if (changed && chatView.state === entry.state) chatView.update({ changed: [], chrome: true });
   }
   if (entry.state.status === 'offline' || entry.state.status === 'idle') applyEvent(entry.state, { type: 'status', status: 'offline' });
@@ -469,6 +467,10 @@ function pollLiveSoon() { clearTimeout(liveTimer); liveTimer = setTimeout(pollLi
 async function refreshStatus() {
   try {
     App.status = await api('GET', 'api/status');
+    const boot = document.querySelector('meta[name="roost-asset"]')?.content;
+    const current = App.status.assetVersion;
+    const update = $('#update-pill');
+    if (update && boot && current && boot !== current) update.hidden = false;
     setConn(true);
     renderStrip();
     if (App.route === 'system') renderSys();
@@ -513,7 +515,7 @@ function localSummary(st, cwd, tool) {
   const u = chatUsage(st);
   s.tokens = u.input + u.cached + u.output || null;
   if (st.status === 'error') { const n = [...st.items].reverse().find((i) => i.kind === 'notice' && i.level === 'error'); s.error = n ? n.text : null; }
-  if (st.model) s.model = modelLabel(tool, st.model);
+  if (st.runningModel || st.model) s.model = modelLabel(tool, st.runningModel || st.model);
   if (st.mode) s.mode = st.mode;
   return s;
 }
@@ -1315,6 +1317,7 @@ function setArchived(on) {
 
 // ------------------------------------------------------------------ shell
 function initShell() {
+  $('#update-pill')?.addEventListener('click', () => location.reload());
   const nav = (href, route, ic, label, kbd, badge) => h('a', { href, 'data-nav': route, 'aria-label': label }, icon(ic, 17), badge ? h('span', { class: 'badge-n', 'data-needs-badge': '', hidden: true }) : null, h('span', { class: 'tip' }, label, kbd ? h('kbd', null, kbd) : null));
   const mod = isMac ? '\u2318K' : 'Ctrl K';
   $('#rail').append(
@@ -1408,6 +1411,11 @@ async function loadModels() {
       if (DEFAULTS[tool].mode == null && d.mode) DEFAULTS[tool].mode = d.mode;
       if (DEFAULTS[tool].model == null && d.model != null && MODELS[tool].some((x) => x.v === d.model)) DEFAULTS[tool].model = d.model;
     }
+    // A chat may have loaded before this authoritative list. Keep its raw saved
+    // value meanwhile, then rebuild the open picker now that names are available.
+    chatView.refreshModels();
+    scheduleCtx();
+    renderBoard();
   } catch {}
 }
 

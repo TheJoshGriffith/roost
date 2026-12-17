@@ -623,7 +623,7 @@ function renderUnifiedDiff(text, opts = {}) {
 // reasoning = the id of a Task tool call, to nest subagent work inside its card.
 const BUSY = new Set(['starting', 'thinking', 'responding', 'tool', 'waiting']);
 function createChatState(meta) {
-  return { meta, items: [], byId: new Map(), status: 'idle', model: null, mode: null, sessionId: null, streaming: new Map(), seq: 0, turnStart: null };
+  return { meta, items: [], byId: new Map(), status: 'idle', model: null, runningModel: null, mode: null, sessionId: null, streaming: new Map(), seq: 0, turnStart: null };
 }
 function applyEvent(st, ev, now = Date.now()) {
   const changed = new Set();
@@ -639,10 +639,10 @@ function applyEvent(st, ev, now = Date.now()) {
       if (ev.status !== 'responding' && ev.status !== 'tool' && ev.status !== 'thinking') closeStreams();
       break;
     case 'session':
-      st.sessionId = ev.id; st.model = ev.model ?? st.model; st.mode = ev.mode ?? st.mode; chrome = true;
+      st.sessionId = ev.id; st.model = ev.model ?? st.model; st.runningModel = ev.runningModel ?? st.runningModel; st.mode = ev.mode ?? st.mode; chrome = true;
       break;
     case 'settings': // the agent switched its own mode (e.g. an "always allow" or leaving plan mode)
-      st.mode = ev.mode ?? st.mode; chrome = true;
+      st.mode = ev.mode ?? st.mode; st.model = ev.model ?? st.model; st.runningModel = ev.runningModel ?? st.runningModel; chrome = true;
       break;
     case 'user': add({ kind: 'user', text: ev.text || '', attachments: ev.attachments, queued: !!ev.queued }); break;
     case 'delta': {
@@ -1238,6 +1238,14 @@ const MODELS = {
   claude: [{ v: '', label: 'Default model' }, { v: 'opus', label: 'Opus' }, { v: 'fable', label: 'Fable' }, { v: 'sonnet', label: 'Sonnet' }, { v: 'haiku', label: 'Haiku' }],
   codex: [{ v: '', label: 'Default model' }],
 };
+function modelChoices(tool, value) {
+  const rows = [...(MODELS[tool] || [])];
+  if (typeof value === 'string' && value && !rows.some((m) => m.v === value)) rows.push({ v: value, label: `${value} (saved; not currently offered)` });
+  return rows;
+}
+function modelName(tool, value) {
+  return ((MODELS[tool] || []).find((m) => m.v === value || m.id === value) || { label: value || 'default model' }).label;
+}
 // Features the backend doesn't support yet stay out of the UI.
 const FEATURES = { attachments: true };
 // A permission request names the exact tool call it's for (toolId); older events
@@ -1384,7 +1392,8 @@ function createChatView(pane, handlers) {
     return { el, pill, renderTitle };
   }
 
-  function pick(label, options, value, onChange, isMode) {
+  function pick(label, initialOptions, value, onChange, isMode) {
+    let options = initialOptions;
     const sel = h('select', { 'aria-label': label }, options.map((o) => h('option', { value: o.v, selected: o.v === value }, o.label)));
     const wrap = h('label', { class: 'pick' }, isMode ? h('span', { class: 'mdot', 'aria-hidden': 'true' }) : null, sel, icon('chevronDown', 13, 'chev'));
     const sync = () => {
@@ -1394,7 +1403,13 @@ function createChatView(pane, handlers) {
     };
     sel.addEventListener('change', () => { sync(); onChange(sel.value); });
     sync();
-    return { el: wrap, sel, sync };
+    const setOptions = (next, selected) => {
+      options = next;
+      sel.replaceChildren(...options.map((o) => h('option', { value: o.v }, o.label)));
+      sel.value = selected;
+      sync();
+    };
+    return { el: wrap, sel, sync, setOptions };
   }
 
   function composer() {
@@ -1420,7 +1435,7 @@ function createChatView(pane, handlers) {
       renderChips(); syncComposer();
     };
     fileIn.addEventListener('change', () => { addFiles(fileIn.files); fileIn.value = ''; });
-    const model = pick('Model', MODELS[meta.tool], st.model || MODELS[meta.tool][0].v, (v) => { st.model = v; handlers.onModel(v); });
+    const model = pick('Model', modelChoices(meta.tool, st.model), st.model ?? (MODELS[meta.tool][0] || {}).v ?? '', (v) => { st.model = v; handlers.onModel(v); });
     const mode = pick('Permission mode', MODES[meta.tool], st.mode || MODES[meta.tool][0].v, (v) => { st.mode = v; handlers.onMode(v); syncComposer(); }, true);
     const send = h('button', { type: 'submit', class: 'send' });
     const stop = h('button', { type: 'button', class: 'send is-stop', 'aria-label': 'Stop', title: 'Stop (Esc)', hidden: true, onclick: () => handlers.onStop() }, icon('stop', 14));
@@ -1490,7 +1505,7 @@ function createChatView(pane, handlers) {
     R.warn.hidden = !(m && m.danger);
     R.warn.querySelector('span').textContent = MODE_WARN[m && m.v] || '';
     R.form.classList.toggle('is-danger', !!(m && m.danger));
-    if (R.model.sel.value !== st.model && st.model) { R.model.sel.value = st.model; R.model.sync(); }
+    if (R.model.sel.value !== st.model && typeof st.model === 'string') { R.model.sel.value = st.model; R.model.sync(); }
     if (R.mode.sel.value !== st.mode && st.mode) { R.mode.sel.value = st.mode; R.mode.sync(); }
   }
   function syncChrome() {
@@ -1522,6 +1537,11 @@ function createChatView(pane, handlers) {
       for (const uid of res.changed) queued.add(slotOf(st, uid));
       if (!raf) raf = requestAnimationFrame(flush);
       if (res.chrome) syncChrome();
+    },
+    refreshModels() {
+      if (!R || !st || !meta) return;
+      R.model.setOptions(modelChoices(meta.tool, st.model), st.model ?? '');
+      syncChrome();
     },
     retitle(t) { if (R && meta) { meta.title = t; R.renderTitle(); } },
     focusComposer() { R && R.ta.focus(); },
@@ -1832,7 +1852,7 @@ function renderContext(x, view) {
   const { st, meta, c } = x;
   const sec = (title, right, ...kids) => h('div', { class: 'ctx-sec' }, h('h3', null, h('span', { class: 'lab' }, title), right), ...kids);
   const sm = statusMeta(st);
-  const model = ((MODELS[meta.tool] || []).find((m) => m.v === (st.model || '')) || { label: st.model || 'default model' }).label;
+  const model = modelName(meta.tool, st.runningModel || st.model || '');
   const modeV = st.mode || ((MODES[meta.tool] || [])[0] || {}).v; // same fallback as the composer's picker
   const mode = modeV ? ((MODES[meta.tool] || []).find((m) => m.v === modeV) || { label: modeV }) : null;
   const prompts = c && c.prompts != null ? c.prompts : st.items.filter((i) => i.kind === 'user').length;

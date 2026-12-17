@@ -4,8 +4,8 @@
 // Both are translated into one small event model that the browser renders:
 //
 //   status      { status }                      idle | starting | thinking | responding | tool | waiting | error | closed
-//   session     { key, id, model, mode }        a new chat got its real id
-//   settings    { mode }                        the agent changed its own permission mode
+//   session     { key, id, model, runningModel, mode } a new chat got its real id
+//   settings    { model, runningModel, mode }   an active setting changed
 //   user        { text, attachments }        attachments: [{ id, name, size, type, image, url }]
 //   delta       { text }                        streaming assistant text
 //   text        { text }                        a finished assistant text block
@@ -15,7 +15,7 @@
 //   tool-result { id, ok, text, patch, diff, exitCode }
 //   permission  { id, name, input, title, description, always }   waiting for approval
 //   permission-resolved { id, decision }
-//   result      { ok, durationMs, cost, tokens:{input, output, cached}, error }
+//   result      { ok, durationMs, cost, tokens:{input, output, cached}, models, error }
 //   notice      { text, level }
 //
 // Every event gets a sequence number so a reconnecting browser can catch up.
@@ -47,7 +47,7 @@ const TEXT_LIMIT = 20000;
 // ------------------------------------------------------------------ remembered chat settings
 // Each chat's permission mode and model survive reloads, restarts and idle closes,
 // and new chats start with the ones you last picked for that tool (never a risky mode).
-//   chat-settings.json: { chats: { "<tool>:<id>": { mode, model } }, last: { <tool>: { mode, model } } }
+//   chat-settings.json: { chats: { "<tool>:<id>": { mode, model, usage } }, last: { <tool>: { mode, model } } }
 // A model of '' means "the tool's default"; a missing one means "not picked".
 const SETTINGS_FILE = process.env.ROOST_CHAT_SETTINGS || path.join(process.env.HOME || '/config/home', '.config/roost/chat-settings.json');
 const VALID_MODES = {
@@ -128,6 +128,23 @@ function rememberSettings(tool, id, patch, asDefault) {
   }
   if (changed) saveSettings();
 }
+// Claude's modelUsage and total_cost_usd are session-cumulative, including after a
+// resume. Keep the last totals beside the chat settings so a later process can turn
+// them back into per-turn deltas instead of charging the whole session again.
+function savedUsage(tool, id) {
+  if (!id) return null;
+  const v = settingsData().chats[`${tool}:${id}`];
+  return v && v.usage && typeof v.usage === 'object' ? v.usage : null;
+}
+function rememberUsage(tool, id, usage) {
+  if (!id || !usage) return;
+  const d = settingsData();
+  const key = `${tool}:${id}`;
+  const cur = d.chats[key] || {};
+  cur.usage = usage;
+  d.chats[key] = cur;
+  saveSettings();
+}
 const chatDefaults = () => Object.fromEntries(['claude', 'codex'].map((t) => {
   const v = savedSettings(t);
   return [t, { mode: v.mode || BUILTIN_MODE[t], model: v.model }];
@@ -150,6 +167,83 @@ function toText(content) {
   return String(content);
 }
 
+const tokenShape = (v = {}) => ({
+  input: (v.inputTokens || 0) + (v.cacheCreationInputTokens || 0),
+  cached: v.cacheReadInputTokens || 0,
+  output: v.outputTokens || 0,
+});
+const turnTokens = (v) => v ? ({
+  input: (v.input_tokens || 0) + (v.cache_creation_input_tokens || 0),
+  cached: v.cache_read_input_tokens || 0,
+  output: v.output_tokens || 0,
+}) : null;
+const minusTokens = (cur, prev) => cur && prev ? Object.fromEntries(['input', 'cached', 'output'].map((k) => [k, Math.max(0, (cur[k] || 0) - (prev[k] || 0))])) : cur;
+
+function cumulativeClaudeUsage(m) {
+  const raw = m.modelUsage || m.model_usage;
+  const models = {};
+  const tokens = { input: 0, cached: 0, output: 0 };
+  if (raw && typeof raw === 'object') for (const [name, v] of Object.entries(raw)) {
+    if (!v || typeof v !== 'object') continue;
+    const t = tokenShape(v);
+    const model = v.canonicalModel || name;
+    const row = models[model] || { input: 0, cached: 0, output: 0, cost: 0 };
+    for (const k of ['input', 'cached', 'output']) { row[k] += t[k]; tokens[k] += t[k]; }
+    row.cost += Number(v.costUSD) || 0;
+    models[model] = row;
+  }
+  return {
+    tokens: Object.keys(models).length ? tokens : null,
+    cost: Number.isFinite(m.total_cost_usd) ? m.total_cost_usd : null,
+    models: Object.keys(models).length ? models : null,
+  };
+}
+
+function claudeUsageDelta(m, previous, resumed) {
+  const current = cumulativeClaudeUsage(m);
+  let tokens = null, cost = null, models = null;
+  if (current.tokens) {
+    if (previous && previous.tokens) {
+      const reset = ['input', 'cached', 'output'].some((k) => (current.tokens[k] || 0) < (previous.tokens[k] || 0))
+        || (current.cost != null && previous.cost != null && current.cost < previous.cost);
+      if (reset) {
+        tokens = current.tokens; cost = current.cost; models = current.models;
+      } else {
+        tokens = minusTokens(current.tokens, previous.tokens);
+        models = {};
+        for (const [name, row] of Object.entries(current.models || {})) {
+          const old = (previous.models || {})[name];
+          const d = minusTokens(row, old);
+          const c = old ? Math.max(0, (row.cost || 0) - (old.cost || 0)) : row.cost || 0;
+          if ((d.input || d.cached || d.output || c)) models[name] = { ...d, cost: c };
+        }
+        cost = current.cost != null && previous.cost != null ? Math.max(0, current.cost - previous.cost) : null;
+      }
+    } else if (!resumed) {
+      tokens = current.tokens; cost = current.cost; models = current.models;
+    } else {
+      // An older session has no Roost baseline yet. The SDK's `usage` is per-turn
+      // for the main loop; prefer that honest partial count over the lifetime total.
+      tokens = turnTokens(m.usage);
+    }
+  } else {
+    tokens = turnTokens(m.usage);
+    if (current.cost != null && previous && previous.cost != null) cost = Math.max(0, current.cost - previous.cost);
+    else if (!resumed) cost = current.cost;
+    current.tokens = previous && previous.tokens || null;
+    current.models = previous && previous.models || null;
+  }
+  return { current, tokens, cost, models };
+}
+
+function resolvedClaudeModel(model) {
+  const rows = claudeModels.list || [];
+  const row = model
+    ? rows.find((r) => r.value === model || r.resolvedModel === model)
+    : rows.find((r) => r.value === 'default');
+  return (row && row.resolvedModel) || model || null;
+}
+
 // ------------------------------------------------------------------ SSE fan-out
 // `since` and `ep` say where the client left off: the last event it has and the session
 // that event came from. A different session (roost restarted, or the chat was closed
@@ -170,7 +264,7 @@ function watch(key, res, since, ep) {
     const gap = same && since > 0 && s.events.length > 0 && s.events[0].seq > since + 1;
     const from = same ? since : 0;
     if (!gap) for (const ev of s.events) if (ev.seq > from) res.write(`data: ${JSON.stringify(ev)}\n\n`);
-    res.write(`data: ${JSON.stringify({ t: 'snapshot', status: s.status, model: s.model, mode: s.mode, live: true, seq: s.seq, ep: s.epoch, gap: gap || undefined })}\n\n`);
+    res.write(`data: ${JSON.stringify({ t: 'snapshot', status: s.status, model: s.model, runningModel: s.runModel || null, mode: s.mode, live: true, seq: s.seq, ep: s.epoch, gap: gap || undefined })}\n\n`);
   } else {
     res.write(`data: ${JSON.stringify({ t: 'snapshot', status: 'offline', live: false, seq: 0 })}\n\n`);
   }
@@ -275,7 +369,10 @@ class ClaudeSession extends LiveSession {
     const { query } = await loadSdk();
     // Everything belonging to one SDK process lives on `run`, so a restart can't be
     // confused by the previous process winding down.
-    const run = { queue: [], wake: null, ended: false, abort: new AbortController() };
+    const run = {
+      queue: [], wake: null, ended: false, abort: new AbortController(),
+      resumed: !!this.id, usage: savedUsage('claude', this.id),
+    };
     this.run = run;
     async function* input() {
       while (!run.ended) {
@@ -389,7 +486,7 @@ class ClaudeSession extends LiveSession {
           this.addKey(`claude:${m.session_id}`);
           if (fresh) {
             this.remember({ mode: this.mode, model: this.modelPicked ? this.model : undefined }, false);
-            this.emit({ t: 'session', key: `claude:${m.session_id}`, id: m.session_id, model: this.model, mode: m.permissionMode });
+            this.emit({ t: 'session', key: `claude:${m.session_id}`, id: m.session_id, model: this.model, runningModel: this.runModel || null, mode: m.permissionMode });
           }
           this.followMode(m.permissionMode);
         } else if (m.subtype === 'compact_boundary') {
@@ -429,11 +526,16 @@ class ClaudeSession extends LiveSession {
         if (this.status !== 'waiting') this.setStatus('thinking');
         break;
       case 'result':
-        this.emit({
-          t: 'result', ok: !m.is_error, durationMs: m.duration_ms, cost: m.total_cost_usd,
-          tokens: m.usage ? { input: (m.usage.input_tokens || 0) + (m.usage.cache_creation_input_tokens || 0), cached: m.usage.cache_read_input_tokens || 0, output: m.usage.output_tokens || 0 } : null,
-          error: m.is_error ? clip(m.result || m.subtype, 2000) : null,
-        });
+        {
+          const usage = claudeUsageDelta(m, this.run && this.run.usage, !!(this.run && this.run.resumed));
+          if (this.run) this.run.usage = usage.current;
+          rememberUsage('claude', this.id, usage.current);
+          this.emit({
+            t: 'result', ok: !m.is_error, durationMs: m.duration_ms, cost: usage.cost,
+            tokens: usage.tokens, models: usage.models,
+            error: m.is_error ? clip(m.result || m.subtype, 2000) : null,
+          });
+        }
         if (m.is_error) claudeAuth.noteError(m.result);
         this.turnStarted = 0;
         this.setStatus('idle');
@@ -457,8 +559,10 @@ class ClaudeSession extends LiveSession {
     if (!validModel(model)) throw Object.assign(new Error('bad model name'), { status: 400 });
     if (this.run && this.run.q) await this.run.q.setModel(model || undefined);
     this.model = model;
+    this.runModel = resolvedClaudeModel(model);
     this.modelPicked = true;
     this.remember({ model }, true);
+    this.emit({ t: 'settings', model, runningModel: this.runModel || null });
     this.emit({ t: 'notice', level: 'info', text: `Model: ${model || 'default'}` });
   }
 
